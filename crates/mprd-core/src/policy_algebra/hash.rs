@@ -6,7 +6,14 @@ use super::ast::{PolicyAtom, PolicyExpr, PolicyKind, PolicyLimits};
 pub const POLICY_ALGEBRA_HASH_DOMAIN_V1: &[u8] = b"MPRD_POLICY_ALGEBRA_V1";
 
 pub fn policy_hash_v1(expr: &PolicyExpr) -> Hash32 {
-    hash::sha256_domain(POLICY_ALGEBRA_HASH_DOMAIN_V1, &encode_policy_v1(expr))
+    encode_and_hash_policy_v1(expr).1
+}
+
+/// Commit to the exact buffer a canonical policy retains.
+pub(super) fn encode_and_hash_policy_v1(expr: &PolicyExpr) -> (Vec<u8>, Hash32) {
+    let bytes = encode_policy_v1(expr);
+    let digest = hash::sha256_domain(POLICY_ALGEBRA_HASH_DOMAIN_V1, &bytes);
+    (bytes, digest)
 }
 
 /// Canonical v1 encoding of a `PolicyExpr`.

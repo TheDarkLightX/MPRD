@@ -1,7 +1,7 @@
 use crate::{MprdError, Result};
 
 use super::ast::{PolicyExpr, PolicyLimits};
-use super::hash::{encode_policy_v1, policy_hash_v1};
+use super::hash::{encode_and_hash_policy_v1, encode_policy_v1};
 
 fn has_complement_pair(flat: &[PolicyExpr]) -> bool {
     // O(n^2) but n is bounded (PolicyLimits.max_children).
@@ -65,8 +65,7 @@ impl CanonicalPolicy {
             )));
         }
 
-        let bytes_v1 = encode_policy_v1(&expr);
-        let hash_v1 = policy_hash_v1(&expr);
+        let (bytes_v1, hash_v1) = encode_and_hash_policy_v1(&expr);
 
         Ok(Self {
             expr,

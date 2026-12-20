@@ -546,50 +546,9 @@ mod tests {
         log.lock().expect("call log").clone()
     }
 
-    fn calls_to_trace(calls: &[&'static str]) -> Vec<ltlf::Valuation> {
-        calls
-            .iter()
-            .map(|c| {
-                let mut v = ltlf::Valuation::new();
-                v.insert((*c).to_string());
-                v
-            })
-            .collect()
-    }
-
-    /// Security-oriented temporal spec for the orchestrator pipeline ordering.
-    ///
-    /// This checks the *gap* that is usually only described in comments:
-    /// multi-step ordering invariants like "verify before execute" and "record (if present) before execute".
-    fn assert_pipeline_temporal_spec(calls: &[&'static str]) {
-        let spec = ltlf::Formula::and(vec![
-            // Core CBC pipeline boundary:
-            ltlf::Formula::precedence("token", "attest"),
-            ltlf::Formula::precedence("attest", "verify"),
-            ltlf::Formula::precedence("verify_ok", "execute"),
-            // Record is optional; if it happens, it must happen before execute.
-            ltlf::Formula::optional_precedence("record", "execute"),
-            // Audit is optional; if it happens, it must be after verify and before record/execute.
-            ltlf::Formula::precedence("verify_ok", "audit"),
-            ltlf::Formula::optional_precedence("audit", "record"),
-            ltlf::Formula::optional_precedence("audit", "execute"),
-            // Record (if present) is never allowed before verify.
-            ltlf::Formula::precedence("verify_ok", "record"),
-            // Safety: if verification fails, execute/record must never happen.
-            // G(verify_fail -> G(!execute))
-            ltlf::Formula::always(ltlf::Formula::or(vec![
-                ltlf::Formula::not_atom("verify_fail"),
-                ltlf::Formula::always(ltlf::Formula::not_atom("execute")),
-            ])),
-            // G(verify_fail -> G(!record))
-            ltlf::Formula::always(ltlf::Formula::or(vec![
-                ltlf::Formula::not_atom("verify_fail"),
-                ltlf::Formula::always(ltlf::Formula::not_atom("record")),
-            ])),
-        ]);
-        let trace = calls_to_trace(calls);
+    fn assert_pipeline_temporal_spec(calls: &[&str]) {
         assert!(
-            ltlf::eval_trace(spec, &trace),
+            crate::orchestrator_ordering::trace_respects_pipeline_spec(calls),
             "temporal spec violated by call trace: {calls:?}"
         );
     }
@@ -3107,28 +3066,6 @@ mod tests {
             out
         }
 
-        fn pipeline_spec() -> ltlf::Formula {
-            ltlf::Formula::and(vec![
-                ltlf::Formula::precedence("token", "attest"),
-                ltlf::Formula::precedence("attest", "verify"),
-                ltlf::Formula::precedence("verify_ok", "execute"),
-                ltlf::Formula::optional_precedence("record", "execute"),
-                ltlf::Formula::precedence("verify_ok", "audit"),
-                ltlf::Formula::optional_precedence("audit", "record"),
-                ltlf::Formula::optional_precedence("audit", "execute"),
-                ltlf::Formula::precedence("verify_ok", "record"),
-                // If verification fails, no execute/record may occur.
-                ltlf::Formula::always(ltlf::Formula::or(vec![
-                    ltlf::Formula::not_atom("verify_fail"),
-                    ltlf::Formula::always(ltlf::Formula::not_atom("execute")),
-                ])),
-                ltlf::Formula::always(ltlf::Formula::or(vec![
-                    ltlf::Formula::not_atom("verify_fail"),
-                    ltlf::Formula::always(ltlf::Formula::not_atom("record")),
-                ])),
-            ])
-        }
-
         fn step(m: &Model) -> Vec<(ltlf::Valuation, Model, bool)> {
             match m.stage {
                 Stage::State => vec![
@@ -3248,7 +3185,7 @@ mod tests {
                     with_audit,
                     with_recorder,
                 };
-                let spec = pipeline_spec();
+                let spec = crate::orchestrator_ordering::pipeline_spec();
                 let ce = ltlf::bmc_find_violation(spec, init, 16, step);
                 assert!(
                     ce.is_none(),

@@ -27,7 +27,7 @@ pub use bdd::{
     POLICY_ROBDD_HASH_DOMAIN_V1, POLICY_ROBDD_SEM_HASH_DOMAIN_V1,
 };
 pub use canon::CanonicalPolicy;
-pub use eval::{evaluate, EvalContext, PolicyEvalResult};
+pub use eval::{evaluate, EvalContext, PolicyEvalResult, PreparedPolicy};
 pub use hash::{decode_policy_v1, policy_hash_v1, POLICY_ALGEBRA_HASH_DOMAIN_V1};
 pub use menu::{
     policy_menu_canonical_v1, policy_menu_entries_v1, policy_menu_entry_v1, PolicyMenuEntry,

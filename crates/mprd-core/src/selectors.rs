@@ -13,6 +13,10 @@
 //! - `ParetoSelector`: Multi-objective optimization with deterministic tie-break
 //! - `EpsilonConstraintSelector`: Hard bounds on secondary metrics
 //! - `MinimaxRegretSelector`: Minimizes worst-case regret under uncertainty
+//! - [`Streaming`]: Opt-in reductions for the same three decisions
+
+mod streaming;
+pub use streaming::Streaming;
 
 use crate::hash::hash_candidate;
 use crate::{
@@ -25,28 +29,64 @@ use std::collections::HashMap;
 // Helper: Extract numeric value with fail-closed semantics
 // =============================================================================
 
-/// Extract a numeric value from verdict limits, failing closed on missing/invalid.
-fn extract_numeric(limits: &HashMap<String, crate::Value>, key: &str) -> Result<i64> {
-    match limits.get(key) {
-        Some(crate::Value::Int(v)) => Ok(*v),
-        Some(crate::Value::UInt(v)) => i64::try_from(*v).map_err(|_| {
-            MprdError::InvalidInput(format!("limit '{}' value {} overflows i64", key, v))
-        }),
-        Some(other) => Err(MprdError::InvalidInput(format!(
-            "limit '{}' has non-numeric type: {:?}",
-            key, other
-        ))),
-        None => Err(MprdError::InvalidInput(format!(
-            "required limit '{}' not found",
-            key
-        ))),
+fn check_shape(candidates: &[CandidateAction], verdicts: &[RuleVerdict]) -> Result<()> {
+    if candidates.len() != verdicts.len() {
+        return Err(MprdError::InvalidInput(
+            "candidates and verdicts length mismatch".into(),
+        ));
     }
+    if candidates.is_empty() {
+        return Err(MprdError::SelectionFailed("no candidates provided".into()));
+    }
+    Ok(())
+}
+
+fn numeric(value: &crate::Value) -> Option<i64> {
+    match value {
+        crate::Value::Int(v) => Some(*v),
+        crate::Value::UInt(v) => i64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+fn invalid_number(kind: &str, key: &str, value: &crate::Value) -> MprdError {
+    MprdError::InvalidInput(match value {
+        crate::Value::UInt(v) => format!("{kind} '{key}' value {v} overflows i64"),
+        other => format!("{kind} '{key}' has non-numeric type: {other:?}"),
+    })
+}
+
+fn extract_numeric(limits: &HashMap<String, crate::Value>, key: &str) -> Result<i64> {
+    let value = limits
+        .get(key)
+        .ok_or_else(|| MprdError::InvalidInput(format!("required limit '{key}' not found")))?;
+    numeric(value).ok_or_else(|| invalid_number("limit", key, value))
 }
 
 /// Compute the canonical hash for a candidate (for deterministic tie-breaks).
 /// This ensures tie-breaks use the actual content hash, not potentially manipulated input.
 fn canonical_hash(candidate: &CandidateAction) -> Hash32 {
     hash_candidate(candidate)
+}
+
+/// Bind the selected occurrence and its content before returning it. All
+/// callers computed the content from the original candidate during ranking.
+fn finish(
+    chosen_index: usize,
+    candidate: &CandidateAction,
+    content: Hash32,
+    policy_hash: PolicyHash,
+) -> Decision {
+    let mut chosen_action = candidate.clone();
+    chosen_action.candidate_hash = content;
+    let mut decision = Decision {
+        chosen_index,
+        chosen_action,
+        policy_hash,
+        decision_commitment: Hash32([0; 32]),
+    };
+    decision.decision_commitment = crate::hash::hash_decision(&decision);
+    decision
 }
 
 // =============================================================================
@@ -78,14 +118,7 @@ impl Selector for ParetoSelector {
         candidates: &[CandidateAction],
         verdicts: &[RuleVerdict],
     ) -> Result<Decision> {
-        if candidates.len() != verdicts.len() {
-            return Err(MprdError::InvalidInput(
-                "candidates and verdicts length mismatch".into(),
-            ));
-        }
-        if candidates.is_empty() {
-            return Err(MprdError::SelectionFailed("no candidates provided".into()));
-        }
+        check_shape(candidates, verdicts)?;
 
         // Filter to allowed candidates with validated risk values
         let mut allowed: Vec<(usize, &CandidateAction, i64, Hash32)> = Vec::new();
@@ -122,14 +155,8 @@ impl Selector for ParetoSelector {
             b.score.cmp(&a.score).then_with(|| hash_a.0.cmp(&hash_b.0))
         });
 
-        let (chosen_index, chosen_action, _, _) = &pareto_front[0];
-
-        Ok(Decision {
-            chosen_index: *chosen_index,
-            chosen_action: (*chosen_action).clone(),
-            policy_hash: *policy_hash,
-            decision_commitment: Hash32([0u8; 32]), // Set by caller or Decision::new
-        })
+        let (index, action, _, content) = pareto_front[0];
+        Ok(finish(index, action, content, *policy_hash))
     }
 }
 
@@ -153,13 +180,20 @@ impl EpsilonConstraintSelector {
 
     /// Check if a verdict satisfies all constraints. Fails closed on missing keys.
     fn check_constraints(&self, verdict: &RuleVerdict) -> Result<bool> {
+        // Feasibility cannot short-circuit validation. Report the first invalid
+        // key in lexical order independently of the map's randomized order.
+        let mut feasible = true;
+        let mut invalid: Option<(&str, MprdError)> = None;
         for (key, max_val) in &self.constraints {
-            let actual = extract_numeric(&verdict.limits, key)?;
-            if actual > *max_val {
-                return Ok(false);
+            match extract_numeric(&verdict.limits, key) {
+                Ok(actual) => feasible &= actual <= *max_val,
+                Err(error) if invalid.as_ref().is_none_or(|(k, _)| key.as_str() < *k) => {
+                    invalid = Some((key, error));
+                }
+                Err(_) => {}
             }
         }
-        Ok(true)
+        invalid.map_or(Ok(feasible), |(_, error)| Err(error))
     }
 }
 
@@ -171,14 +205,7 @@ impl Selector for EpsilonConstraintSelector {
         candidates: &[CandidateAction],
         verdicts: &[RuleVerdict],
     ) -> Result<Decision> {
-        if candidates.len() != verdicts.len() {
-            return Err(MprdError::InvalidInput(
-                "candidates and verdicts length mismatch".into(),
-            ));
-        }
-        if candidates.is_empty() {
-            return Err(MprdError::SelectionFailed("no candidates provided".into()));
-        }
+        check_shape(candidates, verdicts)?;
 
         // Filter to allowed candidates that satisfy constraints
         let mut valid: Vec<(usize, &CandidateAction, Hash32)> = Vec::new();
@@ -202,14 +229,8 @@ impl Selector for EpsilonConstraintSelector {
             b.score.cmp(&a.score).then_with(|| hash_a.0.cmp(&hash_b.0))
         });
 
-        let (chosen_index, chosen_action, _) = &valid[0];
-
-        Ok(Decision {
-            chosen_index: *chosen_index,
-            chosen_action: (*chosen_action).clone(),
-            policy_hash: *policy_hash,
-            decision_commitment: Hash32([0u8; 32]),
-        })
+        let (index, action, content) = valid[0];
+        Ok(finish(index, action, content, *policy_hash))
     }
 }
 
@@ -218,10 +239,11 @@ impl Selector for EpsilonConstraintSelector {
 // =============================================================================
 
 /// Selects the candidate that minimizes worst-case regret across scenarios.
+/// Uses the exact difference over the full range of signed 64-bit outcomes.
 ///
 /// # Fail-Closed Behavior
 /// - Returns error if scenario data is missing or non-numeric
-/// - Requires all candidates to have outcomes for all scenarios found in any candidate
+/// - Requires all candidates to have outcomes for all scenarios found in any allowed candidate
 pub struct MinimaxRegretSelector {
     /// Prefix for scenario keys in verdict.limits.
     pub scenario_prefix: String,
@@ -234,31 +256,45 @@ impl MinimaxRegretSelector {
         }
     }
 
-    /// Extract scenario outcomes from verdict limits, with validation.
-    fn extract_scenarios(&self, verdict: &RuleVerdict) -> Result<HashMap<String, i64>> {
-        let mut scenarios = HashMap::new();
+    /// Visit only allowed-row scenarios. Borrow full keys for reuse in lookups.
+    /// Callers discard all partial aggregates if any value fails validation.
+    fn visit_scenarios<'a>(
+        &self,
+        verdict: &'a RuleVerdict,
+        mut visit: impl FnMut(&'a str, i64),
+    ) -> Result<usize> {
+        let mut count = 0;
+        let mut invalid: Option<(&str, &crate::Value)> = None;
         for (key, value) in &verdict.limits {
-            if key.starts_with(&self.scenario_prefix) {
-                let outcome = match value {
-                    crate::Value::Int(v) => *v,
-                    crate::Value::UInt(v) => i64::try_from(*v).map_err(|_| {
-                        MprdError::InvalidInput(format!(
-                            "scenario '{}' value {} overflows i64",
-                            key, v
-                        ))
-                    })?,
-                    other => {
-                        return Err(MprdError::InvalidInput(format!(
-                            "scenario '{}' has non-numeric type: {:?}",
-                            key, other
-                        )))
-                    }
-                };
-                let scenario_name = key.strip_prefix(&self.scenario_prefix).unwrap_or(key);
-                scenarios.insert(scenario_name.to_string(), outcome);
+            if !key.starts_with(&self.scenario_prefix) {
+                continue;
+            }
+            if let Some(outcome) = numeric(value) {
+                count += 1;
+                visit(key, outcome);
+            } else if invalid.is_none_or(|(k, _)| key.as_str() < k) {
+                invalid = Some((key, value));
             }
         }
-        Ok(scenarios)
+        if let Some((key, value)) = invalid {
+            return Err(invalid_number("scenario", key, value));
+        }
+        Ok(count)
+    }
+
+    fn no_scenarios(&self) -> MprdError {
+        MprdError::InvalidInput(format!(
+            "no scenario data found; MinimaxRegretSelector requires {} prefixed limits",
+            self.scenario_prefix
+        ))
+    }
+
+    fn missing(&self, candidate: &CandidateAction, key: &str) -> MprdError {
+        let name = key.strip_prefix(&self.scenario_prefix).unwrap_or(key);
+        MprdError::InvalidInput(format!(
+            "candidate '{}' missing scenario '{}'",
+            candidate.action_type, name
+        ))
     }
 }
 
@@ -270,14 +306,7 @@ impl Selector for MinimaxRegretSelector {
         candidates: &[CandidateAction],
         verdicts: &[RuleVerdict],
     ) -> Result<Decision> {
-        if candidates.len() != verdicts.len() {
-            return Err(MprdError::InvalidInput(
-                "candidates and verdicts length mismatch".into(),
-            ));
-        }
-        if candidates.is_empty() {
-            return Err(MprdError::SelectionFailed("no candidates provided".into()));
-        }
+        check_shape(candidates, verdicts)?;
 
         // Filter to allowed candidates and extract scenarios
         let mut outcomes: Vec<(usize, &CandidateAction, HashMap<String, i64>, Hash32)> = Vec::new();
@@ -285,7 +314,10 @@ impl Selector for MinimaxRegretSelector {
             if !v.allowed {
                 continue;
             }
-            let scenarios = self.extract_scenarios(v)?;
+            let mut scenarios = HashMap::new();
+            self.visit_scenarios(v, |key, value| {
+                scenarios.insert(key.to_owned(), value);
+            })?;
             outcomes.push((i, c, scenarios, canonical_hash(c)));
         }
 
@@ -303,20 +335,13 @@ impl Selector for MinimaxRegretSelector {
 
         // Fail-closed: require scenario data
         if all_scenarios.is_empty() {
-            return Err(MprdError::InvalidInput(
-                "no scenario data found; MinimaxRegretSelector requires scenario_ prefixed limits"
-                    .into(),
-            ));
+            return Err(self.no_scenarios());
         }
 
-        // Fail-closed: every candidate must have all scenarios
         for (_, c, scenarios, _) in &outcomes {
             for scenario in &all_scenarios {
                 if !scenarios.contains_key(scenario) {
-                    return Err(MprdError::InvalidInput(format!(
-                        "candidate '{}' missing scenario '{}'",
-                        c.action_type, scenario
-                    )));
+                    return Err(self.missing(c, scenario));
                 }
             }
         }
@@ -333,7 +358,7 @@ impl Selector for MinimaxRegretSelector {
         }
 
         // Compute max regret for each candidate
-        let mut regrets: Vec<(usize, &CandidateAction, i64, Hash32)> = outcomes
+        let mut regrets: Vec<(usize, &CandidateAction, u64, Hash32)> = outcomes
             .iter()
             .map(|(i, c, scenarios, hash)| {
                 let max_regret = all_scenarios
@@ -341,7 +366,9 @@ impl Selector for MinimaxRegretSelector {
                     .map(|s| {
                         let best = *best_per_scenario.get(s).unwrap();
                         let actual = *scenarios.get(s).unwrap();
-                        best.saturating_sub(actual) // Use saturating_sub to avoid overflow
+                        // The column maximum is at least actual. Its distance can
+                        // span all of u64 even though each outcome fits in i64.
+                        best.abs_diff(actual)
                     })
                     .max()
                     .unwrap_or(0);
@@ -357,14 +384,8 @@ impl Selector for MinimaxRegretSelector {
                 .then_with(|| hash_a.0.cmp(&hash_b.0))
         });
 
-        let (chosen_index, chosen_action, _, _) = &regrets[0];
-
-        Ok(Decision {
-            chosen_index: *chosen_index,
-            chosen_action: (*chosen_action).clone(),
-            policy_hash: *policy_hash,
-            decision_commitment: Hash32([0u8; 32]),
-        })
+        let (index, action, _, content) = regrets[0];
+        Ok(finish(index, action, content, *policy_hash))
     }
 }
 

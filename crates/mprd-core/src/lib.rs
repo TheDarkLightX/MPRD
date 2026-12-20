@@ -20,6 +20,7 @@ pub mod mpb;
 pub mod nonce;
 pub mod observability;
 pub mod orchestrator;
+pub mod orchestrator_ordering;
 pub mod policy_algebra;
 pub mod registry;
 pub mod selectors;
