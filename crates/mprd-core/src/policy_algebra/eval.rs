@@ -1,3 +1,6 @@
+mod prepared;
+use prepared::Labels;
+pub use prepared::PreparedPolicy;
 use std::collections::BTreeSet;
 
 use crate::verified_kernels::policy_algebra_operators;
@@ -76,15 +79,35 @@ pub fn evaluate(
     ctx: &impl EvalContext,
     limits: PolicyLimits,
 ) -> Result<PolicyEvalResult> {
+    validate_request(expr, limits)?;
+    let mut atoms = BTreeSet::new();
+    deny_if_set(expr, &mut atoms);
+    let vetoes = atoms.iter().map(|atom| {
+        let tag = policy_hash_v1(&PolicyExpr::DenyIf(atom.clone()));
+        (atom, tag)
+    });
+    evaluate_with(expr, ctx, limits, vetoes, Labels::default())
+}
+
+fn validate_request(expr: &PolicyExpr, limits: PolicyLimits) -> Result<usize> {
     limits.validate()?;
-    if expr.node_count() > limits.max_nodes {
+    let count = expr.node_count();
+    if count > limits.max_nodes {
         return Err(MprdError::InvalidInput(format!(
-            "policy too large for evaluation (nodes={} max_nodes={})",
-            expr.node_count(),
+            "policy too large for evaluation (nodes={count} max_nodes={})",
             limits.max_nodes
         )));
     }
+    Ok(count)
+}
 
+fn evaluate_with<'a>(
+    expr: &PolicyExpr,
+    ctx: &impl EvalContext,
+    limits: PolicyLimits,
+    vetoes: impl Iterator<Item = (&'a PolicyAtom, Hash32)>,
+    labels: Labels<'_>,
+) -> Result<PolicyEvalResult> {
     let mut trace = PolicyTrace::new();
 
     // CBC: use the verified policy_algebra_operators kernel as a bounded evaluation budget.
@@ -142,13 +165,8 @@ pub fn evaluate(
     let mut budget = KernelBudget::new();
 
     // Phase 1: evaluate veto guards globally.
-    let mut deny_if_atoms: BTreeSet<PolicyAtom> = BTreeSet::new();
-    deny_if_set(expr, &mut deny_if_atoms);
-
-    for atom in deny_if_atoms {
-        let node = PolicyExpr::DenyIf(atom.clone());
-        let node_hash = policy_hash_v1(&node);
-        match ctx.signal(&atom) {
+    for (atom, node_hash) in vetoes {
+        match ctx.signal(atom) {
             None => {
                 push_trace(
                     &mut trace,
@@ -208,8 +226,9 @@ pub fn evaluate(
         limits: PolicyLimits,
         trace: &mut PolicyTrace,
         budget: &mut KernelBudget,
+        labels: Labels<'_>,
     ) -> Result<PolicyOutcomeKind> {
-        let node_hash = policy_hash_v1(expr);
+        let (node_hash, child_labels) = labels.open(expr)?;
 
         let out = match expr {
             PolicyExpr::True => PolicyOutcomeKind::Allow,
@@ -223,7 +242,8 @@ pub fn evaluate(
             PolicyExpr::Not(p) => {
                 budget.enter_composite()?;
                 budget.charge_not()?;
-                let child_outcome = eval_node(p, ctx, limits, trace, budget)?;
+                let child_outcome =
+                    eval_node(p, ctx, limits, trace, budget, child_labels.child(0))?;
                 let out = if has_missing_signal(p, ctx) {
                     PolicyOutcomeKind::DenySoft
                 } else {
@@ -242,9 +262,9 @@ pub fn evaluate(
                 budget.charge_and()?;
                 let mut saw_any = false;
                 let mut local_out = PolicyOutcomeKind::Allow;
-                for ch in children {
+                for (i, ch) in children.iter().enumerate() {
                     saw_any = true;
-                    match eval_node(ch, ctx, limits, trace, budget)? {
+                    match eval_node(ch, ctx, limits, trace, budget, child_labels.child(i))? {
                         PolicyOutcomeKind::Allow | PolicyOutcomeKind::Neutral => {}
                         PolicyOutcomeKind::DenySoft => {
                             local_out = PolicyOutcomeKind::DenySoft;
@@ -267,8 +287,8 @@ pub fn evaluate(
                 budget.charge_or()?;
                 let mut any_allow = false;
                 let mut veto = false;
-                for ch in children {
-                    match eval_node(ch, ctx, limits, trace, budget)? {
+                for (i, ch) in children.iter().enumerate() {
+                    match eval_node(ch, ctx, limits, trace, budget, child_labels.child(i))? {
                         PolicyOutcomeKind::Allow => {
                             any_allow = true;
                             break;
@@ -299,8 +319,8 @@ pub fn evaluate(
                 } else {
                     let mut allow_count: usize = 0;
                     let mut veto = false;
-                    for ch in children {
-                        match eval_node(ch, ctx, limits, trace, budget)? {
+                    for (i, ch) in children.iter().enumerate() {
+                        match eval_node(ch, ctx, limits, trace, budget, child_labels.child(i))? {
                             PolicyOutcomeKind::Allow => {
                                 allow_count = allow_count.saturating_add(1);
                             }
@@ -351,6 +371,6 @@ pub fn evaluate(
         Ok(out)
     }
 
-    let outcome = eval_node(expr, ctx, limits, &mut trace, &mut budget)?;
+    let outcome = eval_node(expr, ctx, limits, &mut trace, &mut budget, labels)?;
     Ok(PolicyEvalResult { outcome, trace })
 }

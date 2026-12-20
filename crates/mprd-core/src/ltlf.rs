@@ -21,6 +21,9 @@ use std::collections::BTreeSet;
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 
+mod compiled;
+pub use compiled::CompiledFormula;
+
 /// Propositional valuation at a single trace step.
 ///
 /// We intentionally use `BTreeSet<String>` for deterministic behavior and stable debugging.
@@ -847,12 +850,19 @@ mod tests {
         #[test]
         fn prop_eval_trace_matches_direct_semantics(
             f in formula_strategy(),
-            masks in prop::collection::vec(0u8..16u8, 1..=6)
+            masks in prop::collection::vec(0u8..16u8, 0..=6)
         ) {
             let trace: Vec<Valuation> = masks.into_iter().map(valuation_from_mask).collect();
             let got = eval_trace(f.clone(), &trace);
             let want = sat_trace(&f, &trace);
             prop_assert_eq!(got, want);
+            let mut compiled = CompiledFormula::new(&f);
+            prop_assert_eq!(compiled.eval(&trace), want);
+            for end in 0..=trace.len() {
+                if let Some(definite) = compiled.eval_prefix(&trace[..end]) {
+                    prop_assert_eq!(definite, want);
+                }
+            }
         }
     }
 
