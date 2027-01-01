@@ -176,6 +176,7 @@ export function AutopilotProvider({ children }: { children: ReactNode }) {
                 dispatch({ type: 'SET_FROM_BACKEND', state });
                 dispatch({ type: 'SET_ACTIONS', actions });
             } catch {
+                // Keep the last confirmed state until the next scheduled refresh.
             }
         };
 

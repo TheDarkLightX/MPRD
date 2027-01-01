@@ -3,7 +3,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import type { ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { createPipelineWebSocket } from '../api/client';
-import type { PipelineEvent } from '../api/types';
+import { decisionPipeline, isDecisionEvent } from '../algorithms/decisionEvents';
 import type { LivePipelineState, PipelineStage, PipelineStageInfo, StageStatus } from '../api/types';
 import { USE_MOCK_DATA } from '../config';
 
@@ -43,35 +43,6 @@ function upsertStage(
   return next;
 }
 
-function pipelineStateFromDecisionCompleted(event: PipelineEvent): LivePipelineState {
-  const proofStatus = event.proofStatus ?? 'pending';
-  const executionStatus = event.executionStatus ?? 'skipped';
-
-  const verify: StageStatus = proofStatus === 'failed' ? 'failed' : 'complete';
-  const execute: StageStatus =
-    verify === 'failed' ? 'pending' : executionStatus === 'failed' ? 'failed' : executionStatus === 'success' ? 'complete' : 'pending';
-
-  const stages: PipelineStageInfo[] = [
-    { stage: 'state', status: 'complete' },
-    { stage: 'propose', status: 'complete' },
-    { stage: 'evaluate', status: 'complete' },
-    { stage: 'select', status: 'complete' },
-    { stage: 'token', status: 'complete' },
-    { stage: 'attest', status: 'complete' },
-    { stage: 'verify', status: verify },
-    { stage: 'execute', status: execute },
-  ];
-
-  return {
-    decisionId: event.decisionId,
-    policyHash: event.policyHash,
-    stateHash: event.stateHash,
-    candidateCount: event.candidateCount,
-    stages,
-    startedAt: Date.now(),
-  };
-}
-
 export function LiveEventsProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [pipelineState, setPipelineState] = useState<LivePipelineState | null>(null);
@@ -106,8 +77,8 @@ export function LiveEventsProvider({ children }: { children: ReactNode }) {
       stop();
 
       const ws = createPipelineWebSocket((event) => {
-        if (event.type === 'decision_completed') {
-          setPipelineState(pipelineStateFromDecisionCompleted(event));
+        if (isDecisionEvent(event)) {
+          setPipelineState(decisionPipeline(event));
           void queryClient.invalidateQueries({ queryKey: ['decisions'] });
           void queryClient.invalidateQueries({ queryKey: ['metrics'] });
           void queryClient.invalidateQueries({ queryKey: ['alerts'] });
