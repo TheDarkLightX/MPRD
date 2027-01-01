@@ -27,6 +27,30 @@ verify() {
     [[ ${hash%% *} == "$2" ]] || fail "Checksum mismatch. No changes to the launcher."
 }
 
+# Only an authorized person may agree to IDNI's terms. Pin the exact text
+# independently of both the release package and the caller's acknowledgement.
+tau_terms_sha256=2b7f7abfabd69a5214781d4b1327f0c559d1d2dabfe579b84afde2a4132c4632
+tau_terms_url=https://raw.githubusercontent.com/IDNI/tau-lang/v0.8.6/LICENSE.md
+require_tau_license() {
+    local answer
+    printf 'Tau 0.8.6 is separately licensed by IDNI AG. Review %s\n' "$tau_terms_url" >&2
+    if [[ -n ${MPRD_TAU_ACCEPTED_LICENSE_SHA256:-} ]]; then
+        [[ $MPRD_TAU_ACCEPTED_LICENSE_SHA256 == "$tau_terms_sha256" ]] ||
+            fail "The previously accepted license does not match Tau 0.8.6."
+        return
+    fi
+    [[ -t 0 && -t 2 ]] || fail "Automatic Tau installation requires prior agreement. See docs/SDK_QUICKSTART.md or provide your licensed TAU_BIN."
+    if [[ -n ${MPRD_TAU_LICENSE_FILE:-} ]]; then
+        cp -- "$MPRD_TAU_LICENSE_FILE" "$stage/terms"
+    else
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 "$tau_terms_url" -o "$stage/terms"
+    fi
+    verify "$stage/terms" "$tau_terms_sha256"
+    cat "$stage/terms" >&2
+    printf '\nIf authorized, type ACCEPT to agree to the Tau 0.8.6 license and install Tau. Any other response cancels.\n> ' >&2
+    IFS= read -r answer && [[ $answer == ACCEPT ]] || fail "Cancelled before installing Tau."
+}
+
 # Select the official release archive for this host. Retain libraries and notices.
 if [[ -n ${TAU_BIN:-} ]]; then
     tau=$(command -v "$TAU_BIN") || fail "TAU_BIN is unavailable"
@@ -47,6 +71,7 @@ else
             digest=8c2cc097cac0a4c5be90245ab15018d8ad0c4f4345799167f6a2a28dc40e8e08 ;;
         *) fail "Use TAU_BIN with a compatible Tau 0.8.6 executable on this host." ;;
     esac
+    require_tau_license
     package=${MPRD_TAU_ARCHIVE:-"$stage/$asset"}
     if [[ -z ${MPRD_TAU_ARCHIVE:-} ]]; then
         printf 'Fetching the official Tau 0.8.6 release. Its license and notices apply.\n' >&2
@@ -57,9 +82,11 @@ else
     case "$asset" in
         *.deb)
             dpkg-deb -x "$package" "$stage/runtime"
+            verify "$stage/runtime/usr/share/doc/tau/LICENSE.md" "$tau_terms_sha256"
             tau="$stage/runtime/usr/bin/tau" ;;
         *.zip)
             unzip -q "$package" -d "$stage/runtime"
+            verify "$stage/runtime/LICENSE.md" "$tau_terms_sha256"
             tau="$stage/runtime/tau" ;;
     esac
     if [[ -z ${MPRD_TAU_ARCHIVE:-} ]]; then rm -- "$package"; fi
@@ -78,6 +105,8 @@ else
         install -m 700 "${CARGO_TARGET_DIR:-target}/debug/mprd" "$stage/mprd"
     )
 fi
+
+install -m 600 "$project/LICENSE" "$stage/LICENSE"
 
 # Exercise real inputs before selecting this installation. No queue is created.
 (
@@ -98,9 +127,13 @@ case "${1:-}" in
             validate|verify) exec "$cli" "$@" ;;
             *) echo "Use mprd-local policy validate or mprd-local policy verify." >&2; exit 2 ;;
         esac ;;
+    --license)
+        cat "$(dirname "$cli")/LICENSE"
+        echo "Tau 0.8.6 is separately licensed by IDNI AG."
+        echo "https://github.com/IDNI/tau-lang/blob/v0.8.6/LICENSE.md" ;;
     --tau-bin) printf '%s\n' "$TAU_BIN" ;;
     ""|-h|--help)
-        echo "Also available: mprd-local policy validate, policy verify and --tau-bin"
+        echo "Also available: mprd-local policy validate, policy verify, --license and --tau-bin"
         exec "$cli" run --help ;;
     *) echo "Use mprd-local run, policy validate or policy verify." >&2; exit 2 ;;
 esac
