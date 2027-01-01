@@ -89,7 +89,7 @@ impl SignedRegistryStateV1 {
         }
 
         let mut policies = self.state.authorized_policies.clone();
-        policies.sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+        policies.sort_by_key(|a| a.policy_hash.0);
 
         // Fail-closed: require policies already canonical (sorted, unique).
         if policies != self.state.authorized_policies {
@@ -153,9 +153,7 @@ impl SignedRegistryStateV1 {
         signed_at_ms: i64,
         mut state: RegistryStateV1,
     ) -> Result<Self> {
-        state
-            .authorized_policies
-            .sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+        state.authorized_policies.sort_by_key(|a| a.policy_hash.0);
         let signer_pubkey = signing_key.verifying_key().to_bytes();
         let mut out = Self {
             registry_state_version: REGISTRY_STATE_VERSION,
@@ -221,7 +219,7 @@ impl QuorumSignedRegistryStateV1 {
         }
 
         let mut policies = self.state.authorized_policies.clone();
-        policies.sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+        policies.sort_by_key(|a| a.policy_hash.0);
 
         // Fail-closed: require policies already canonical (sorted, unique).
         if policies != self.state.authorized_policies {
@@ -336,7 +334,7 @@ impl QuorumSignedRegistryStateV1 {
         let mut sorted_state = state.clone();
         sorted_state
             .authorized_policies
-            .sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+            .sort_by_key(|a| a.policy_hash.0);
 
         let temp = Self {
             registry_state_version: QUORUM_REGISTRY_STATE_VERSION,
@@ -366,7 +364,7 @@ impl QuorumSignedRegistryStateV1 {
         let mut sorted_state = state;
         sorted_state
             .authorized_policies
-            .sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+            .sort_by_key(|a| a.policy_hash.0);
 
         Ok(Self {
             registry_state_version: QUORUM_REGISTRY_STATE_VERSION,
@@ -426,7 +424,7 @@ impl WeightedQuorumSignedRegistryStateV1 {
         }
 
         let mut policies = self.state.authorized_policies.clone();
-        policies.sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+        policies.sort_by_key(|a| a.policy_hash.0);
 
         // Fail-closed: require policies already canonical (sorted, unique).
         if policies != self.state.authorized_policies {
@@ -533,7 +531,7 @@ impl WeightedQuorumSignedRegistryStateV1 {
         let mut sorted_state = state.clone();
         sorted_state
             .authorized_policies
-            .sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+            .sort_by_key(|a| a.policy_hash.0);
 
         let temp = Self {
             registry_state_version: WEIGHTED_QUORUM_REGISTRY_STATE_VERSION,
@@ -563,7 +561,7 @@ impl WeightedQuorumSignedRegistryStateV1 {
         let mut sorted_state = state;
         sorted_state
             .authorized_policies
-            .sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+            .sort_by_key(|a| a.policy_hash.0);
 
         Ok(Self {
             registry_state_version: WEIGHTED_QUORUM_REGISTRY_STATE_VERSION,

@@ -1,0 +1,13 @@
+# One row per proposed operation. The operator supplies all five facts.
+# Scores and operation labels are used only after the allow bits return.
+i_risk:bv[64]     := in file("inputs/risk.in").
+i_max_risk:bv[64] := in file("inputs/max_risk.in").
+i_cost:bv[64]     := in file("inputs/cost.in").
+i_max_cost:bv[64] := in file("inputs/max_cost.in").
+i_approved:sbf    := in file("inputs/approved.in").
+o_allow:sbf       := out file("outputs/allow.out").
+
+always (
+    (o_allow[t] = 1) <-> ((i_approved[t] = 1) &&
+        (i_risk[t] <= i_max_risk[t]) && (i_cost[t] <= i_max_cost[t]))
+).

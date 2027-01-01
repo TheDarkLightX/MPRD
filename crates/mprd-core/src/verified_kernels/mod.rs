@@ -21,6 +21,7 @@
     clippy::collapsible_else_if,
     clippy::clone_on_copy,
     clippy::double_comparisons,
+    clippy::derivable_impls,
     clippy::manual_clamp,
     clippy::manual_range_contains,
     clippy::needless_bool,

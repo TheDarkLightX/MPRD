@@ -54,6 +54,11 @@ pub trait DecisionRecorder {
 /// - Implementations MUST be bounded and MUST NOT introduce unbounded work on the hot path.
 /// - Errors are treated as best-effort (they are logged, but do not fail the pipeline).
 pub trait DecisionAuditRecorder {
+    /// Required recorders must persist both checkpoints before any effect.
+    fn required(&self) -> bool {
+        false
+    }
+
     /// Called after ZK verification succeeds but before execution.
     fn record_verified_decision(
         &self,
@@ -364,6 +369,9 @@ where
                     &verdicts,
                     &decision,
                 ) {
+                    if a.required() {
+                        return Err(e);
+                    }
                     warn!(error = %e, "Audit recorder failed (continuing)");
                     if let Some(m) = inputs.metrics {
                         m.inc_failure_reason("audit_recorder.failed");
@@ -397,6 +405,9 @@ where
             .inspect_err(|e| record_stage_failure(inputs.metrics, "execute", e))?;
             if let Some(a) = inputs.audit_recorder {
                 if let Err(e) = a.record_execution_ready(&ready) {
+                    if a.required() {
+                        return Err(e);
+                    }
                     warn!(error = %e, "Ready audit recorder failed (continuing)");
                     if let Some(m) = inputs.metrics {
                         m.inc_failure_reason("audit_recorder.ready_failed");
@@ -966,10 +977,14 @@ mod tests {
     }
 
     struct LoggedReadyAuditRecorder {
+        fail: Option<&'static str>,
         log: CallLog,
     }
 
     impl DecisionAuditRecorder for LoggedReadyAuditRecorder {
+        fn required(&self) -> bool {
+            true
+        }
         fn record_verified_decision(
             &self,
             _token: &DecisionToken,
@@ -980,11 +995,17 @@ mod tests {
             _decision: &Decision,
         ) -> Result<()> {
             push_call(&self.log, "audit");
+            if self.fail == Some("audit") {
+                return Err(MprdError::ExecutionError("audit".into()));
+            }
             Ok(())
         }
 
         fn record_execution_ready(&self, _ready: &crate::ExecutionReadyBundle<'_>) -> Result<()> {
             push_call(&self.log, "audit_ready");
+            if self.fail == Some("audit_ready") {
+                return Err(MprdError::ExecutionError("audit_ready".into()));
+            }
             Ok(())
         }
     }
@@ -2331,6 +2352,12 @@ mod tests {
 
     #[test]
     fn run_once_orders_verify_then_audit_then_record_then_ready_audit_then_execute() {
+        for fail in [None, Some("audit"), Some("audit_ready")] {
+            check_audit_sequence(fail)
+        }
+    }
+
+    fn check_audit_sequence(fail: Option<&'static str>) {
         let log = new_call_log();
         let state_provider = LoggedStateProvider {
             log: log.clone(),
@@ -2366,7 +2393,10 @@ mod tests {
         };
         let executor = LoggedExecutor { log: log.clone() };
         let recorder = LoggedRecorder { log: log.clone() };
-        let audit = LoggedReadyAuditRecorder { log: log.clone() };
+        let audit = LoggedReadyAuditRecorder {
+            log: log.clone(),
+            fail,
+        };
         let policy_hash = dummy_hash(9);
         let policy_ref = PolicyRef {
             policy_epoch: 1,
@@ -2390,8 +2420,15 @@ mod tests {
                 audit_recorder: Some(&audit),
             },
             recorder: &recorder,
-        })
-        .expect("success");
+        });
+        if let Some(stage) = fail {
+            assert!(matches!(result,Err(MprdError::ExecutionError(msg)) if msg==stage));
+            let calls = call_log_snapshot(&log);
+            assert_eq!(calls.last().copied(), Some(stage));
+            assert!(!calls.contains(&"execute"));
+            return;
+        }
+        let result = result.expect("success");
 
         assert!(result.success);
         let calls = call_log_snapshot(&log);

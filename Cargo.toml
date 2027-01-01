@@ -23,8 +23,6 @@ resolver = "2"
 
 # methods hosts the Risc0 methods + guest crates used by mprd-zk.
 
-[patch.crates-io]
-ark-relations = { path = "vendor/ark-relations-0.4.0" }
 
 # Security hardening for release builds
 [profile.release]

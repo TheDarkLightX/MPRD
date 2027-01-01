@@ -23,7 +23,7 @@
 //! - Anti-replay checks have passed
 //!
 //! Postconditions:
-//! - Either the action is executed exactly once, or not at all
+//! - Delivery guarantees depend on the executor and downstream system
 //! - Execution result is recorded for audit
 
 use mprd_core::{
@@ -38,7 +38,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::egress;
+use crate::{egress, publication};
 
 fn require_action_preimage(verified: &VerifiedBundle<'_>) -> Result<Vec<u8>> {
     Ok(mprd_core::execution_boundary_witness_v1(verified)?
@@ -874,10 +874,12 @@ impl IdempotentHttpExecutor {
         let effect_journal_root = config.effect_journal_root.clone().ok_or_else(|| {
             MprdError::ConfigError("idempotent_http requires effect_journal_root".into())
         })?;
+        let mut inner = HttpExecutor::new(config)?;
+        // After an uncertain response only reconciliation may authorize a retry.
+        inner.config.retry_count = 0;
         fs::create_dir_all(&effect_journal_root).map_err(|e| {
             MprdError::ExecutionError(format!("Failed to create HTTP effect journal dir: {}", e))
         })?;
-        let inner = HttpExecutor::new(config)?;
         Ok(Self {
             inner,
             effect_journal_root,
@@ -903,38 +905,54 @@ impl IdempotentHttpExecutor {
         ))
     }
 
-    fn persist_barrier_payload<T: Serialize>(
-        mut file: File,
-        path: &Path,
-        payload: &T,
-    ) -> Result<()> {
-        let json = serde_json::to_vec(payload).map_err(|e| {
-            MprdError::ExecutionError(format!("Failed to serialize HTTP effect barrier: {}", e))
-        })?;
-        file.write_all(&json).map_err(|e| {
-            MprdError::ExecutionError(format!(
-                "Failed to write HTTP effect barrier {}: {}",
-                path.display(),
-                e
-            ))
-        })?;
-        file.write_all(b"\n").map_err(|e| {
-            MprdError::ExecutionError(format!(
-                "Failed to write HTTP effect barrier {}: {}",
-                path.display(),
-                e
-            ))
-        })?;
-        file.flush().map_err(|e| {
-            MprdError::ExecutionError(format!(
-                "Failed to flush HTTP effect barrier {}: {}",
-                path.display(),
-                e
-            ))
+    fn matches_commit(path: &Path, payload: &ExecutePayload) -> Result<bool> {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(MprdError::ExecutionError(format!(
+                    "inspect HTTP commit: {e}"
+                )))
+            }
+            Ok(_) => {}
+        }
+        let prior = parse_committed_http_effect_barrier(path)?;
+        if prior.state_hash_hex != payload.state_hash
+            || prior.action_hash_hex != payload.action_hash
+            || prior.nonce_or_tx_hash_hex != payload.nonce_or_tx_hash
+            || prior.idempotency_key_v1 != payload.idempotency_key_v1
+            || prior.policy_hash_hex != payload.policy_hash
+            || prior.resolution_kind.is_none()
+        {
+            return Err(MprdError::ExecutionError(
+                "HTTP commitment differs from request".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    // Journal only the identity needed for recovery. A proof may exceed the
+    // reader's 64 KiB limit and must never make a pending operation unreadable.
+    fn identity(payload: &ExecutePayload) -> serde_json::Value {
+        serde_json::json!({
+            "idempotency_key_v1": payload.idempotency_key_v1, "policy_hash": payload.policy_hash,
+            "state_hash": payload.state_hash, "action_hash": payload.action_hash,
+            "nonce_or_tx_hash": payload.nonce_or_tx_hash, "timestamp_ms": payload.timestamp_ms
         })
     }
 
-    fn clear_pending(path: &PathBuf) -> Result<()> {
+    fn encode_marker(value: &impl Serialize) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(value)
+            .map_err(|e| MprdError::ExecutionError(format!("serialize HTTP marker: {e}")))?;
+        bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_HTTP_EFFECT_BARRIER_BYTES {
+            return Err(MprdError::ExecutionError(
+                "HTTP marker exceeds journal limit".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn clear_pending(path: &Path) -> Result<()> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -970,8 +988,8 @@ impl IdempotentHttpExecutor {
     }
 
     fn write_committed_barrier_document(
-        pending: &PathBuf,
-        committed: &PathBuf,
+        pending: &Path,
+        committed: &Path,
         mut document: serde_json::Map<String, serde_json::Value>,
         resolution_kind: CommittedHttpEffectBarrierResolutionKind,
     ) -> Result<()> {
@@ -979,18 +997,11 @@ impl IdempotentHttpExecutor {
             "effect_barrier_resolution_kind".into(),
             serde_json::Value::String(resolution_kind.as_str().to_string()),
         );
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(committed)
-            .map_err(|e| {
-                MprdError::ExecutionError(format!(
-                    "Failed to create committed HTTP effect barrier {}: {}",
-                    committed.display(),
-                    e
-                ))
-            })?;
-        Self::persist_barrier_payload(file, committed, &document)?;
+        if !publication::publish(committed, &Self::encode_marker(&document)?)? {
+            return Err(MprdError::ExecutionError(
+                "HTTP commit already exists".into(),
+            ));
+        }
         Self::clear_pending(pending)
     }
 
@@ -999,45 +1010,22 @@ impl IdempotentHttpExecutor {
         token: &DecisionToken,
         payload: &ExecutePayload,
     ) -> Result<EffectBarrierState> {
-        let base_dir = self.journal_base_dir(token);
-        fs::create_dir_all(&base_dir).map_err(|e| {
-            MprdError::ExecutionError(format!(
-                "Failed to create HTTP effect journal dir {}: {}",
-                base_dir.display(),
-                e
-            ))
-        })?;
-
         let committed = self.committed_path(token);
-        if committed.exists() {
+        if Self::matches_commit(&committed, payload)? {
             return Ok(EffectBarrierState::Committed(committed));
         }
-
         let pending = self.pending_path(token);
-        let file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pending)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok(EffectBarrierState::BlockedPending(pending));
-            }
-            Err(e) => {
-                return Err(MprdError::ExecutionError(format!(
-                    "Failed to create HTTP effect barrier {}: {}",
-                    pending.display(),
-                    e
-                )));
-            }
-        };
-        match Self::persist_barrier_payload(file, &pending, payload) {
-            Ok(()) => Ok(EffectBarrierState::Pending { pending, committed }),
-            Err(err) => {
-                let _ = Self::clear_pending(&pending);
-                Err(err)
-            }
+        let bytes = Self::encode_marker(&Self::identity(payload))?;
+        if !publication::publish(&pending, &bytes)? {
+            return Ok(EffectBarrierState::BlockedPending(pending));
         }
+        // Another process may have committed and cleared its pending marker
+        // between our initial read and our successful reservation.
+        if Self::matches_commit(&committed, payload)? {
+            Self::clear_pending(&pending)?;
+            return Ok(EffectBarrierState::Committed(committed));
+        }
+        Ok(EffectBarrierState::Pending { pending, committed })
     }
 
     fn execute_payload_idempotent(
@@ -1061,31 +1049,19 @@ impl IdempotentHttpExecutor {
                 let result = self.inner.execute_payload(token, payload);
                 match result {
                     Ok(result) if result.success => {
-                        if committed.exists() {
-                            Self::clear_pending(&pending)?;
-                        } else {
-                            let document =
-                                serde_json::to_value(payload).map_err(|e| {
-                                    MprdError::ExecutionError(format!(
-                                        "Failed to serialize committed HTTP effect barrier payload: {}",
-                                        e
-                                    ))
-                                })?
+                        let document =
+                            Self::identity(payload)
                                 .as_object()
                                 .cloned()
                                 .ok_or_else(|| {
-                                    MprdError::ExecutionError(
-                                        "Committed HTTP effect barrier payload is not a JSON object"
-                                            .into(),
-                                    )
+                                    MprdError::ExecutionError("expected HTTP identity".into())
                                 })?;
-                            Self::write_committed_barrier_document(
-                                &pending,
-                                &committed,
-                                document,
-                                CommittedHttpEffectBarrierResolutionKind::Automatic,
-                            )?;
-                        }
+                        Self::write_committed_barrier_document(
+                            &pending,
+                            &committed,
+                            document,
+                            CommittedHttpEffectBarrierResolutionKind::Automatic,
+                        )?;
                         Ok(ExecutionResult {
                             success: true,
                             message: Some(match result.message {
@@ -1360,7 +1336,8 @@ impl FileExecutor {
 }
 
 /// Record written to the audit file.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct AuditRecord {
     timestamp: String,
     idempotency_key_v1: String,
@@ -1487,7 +1464,7 @@ impl ExecutorAdapter for FileExecutor {
 // Idempotent File Executor (per-nonce audit records)
 // =============================================================================
 
-/// Executor that writes exactly one audit record per nonce.
+/// Executor that publishes one complete audit record per execution key.
 ///
 /// This is useful when the downstream effect must be idempotent across retries
 /// and across process restarts.
@@ -1513,102 +1490,61 @@ impl IdempotentFileExecutor {
             .join(policy)
             .join(format!("{}.json", idempotency_key))
     }
+    fn record(&self, token: &DecisionToken, record: AuditRecord) -> Result<ExecutionResult> {
+        let path = self.record_path(token);
+        let mut bytes = serde_json::to_vec(&record)
+            .map_err(|e| MprdError::ExecutionError(format!("serialize audit record: {e}")))?;
+        bytes.push(b'\n');
+        let created = publication::publish(&path, &bytes)?;
+        if !created {
+            // The local wall-clock stamp is the only non-repeatable audit field.
+            let existing = publication::read(&path, bytes.len() as u64 + 64)?;
+            let mut prior: AuditRecord = serde_json::from_slice(&existing).map_err(|e| {
+                MprdError::ExecutionError(format!("invalid previous audit record: {e}"))
+            })?;
+            chrono::DateTime::parse_from_rfc3339(&prior.timestamp)
+                .map_err(|e| MprdError::ExecutionError(format!("invalid audit timestamp: {e}")))?;
+            prior.timestamp.clone_from(&record.timestamp);
+            if prior != record {
+                return Err(MprdError::ExecutionError(
+                    "audit record differs from committed action".into(),
+                ));
+            }
+        }
+        let status = if created {
+            "Recorded to"
+        } else {
+            "Already recorded:"
+        };
+        Ok(ExecutionResult {
+            success: true,
+            message: Some(format!("{status} {}", path.display())),
+        })
+    }
 }
 
 impl ExecutorAdapter for IdempotentFileExecutor {
     fn execute(&self, verified: &VerifiedBundle<'_>) -> Result<ExecutionResult> {
         let token = verified.token();
-        let proof = verified.proof();
-        let action_preimage = require_action_preimage(verified)?;
-        let record = audit_record_from_parts(token, proof, &action_preimage, None, None);
-
-        let path = self.record_path(token);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                MprdError::ExecutionError(format!("Failed to create audit dir: {}", e))
-            })?;
-        }
-
-        // Fail-closed on IO errors; succeed idempotently if already recorded.
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok(ExecutionResult {
-                    success: true,
-                    message: Some(format!("Already recorded: {}", path.display())),
-                });
-            }
-            Err(e) => {
-                return Err(MprdError::ExecutionError(format!(
-                    "Failed to create audit record: {}",
-                    e
-                )));
-            }
-        };
-
-        let json = serde_json::to_vec(&record)
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to serialize record: {}", e)))?;
-        file.write_all(&json)
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to write: {}", e)))?;
-        file.write_all(b"\n")
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to write: {}", e)))?;
-        file.flush()
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to flush: {}", e)))?;
-
-        Ok(ExecutionResult {
-            success: true,
-            message: Some(format!("Recorded to {}", path.display())),
-        })
+        let preimage = require_action_preimage(verified)?;
+        self.record(
+            token,
+            audit_record_from_parts(token, verified.proof(), &preimage, None, None),
+        )
     }
 
     fn execute_ready(&self, ready: &ExecutionReadyBundle<'_>) -> Result<ExecutionResult> {
         let token = ready.token();
-        let proof = ready.proof();
-        let action_preimage = require_ready_action_preimage(ready);
-        let record = audit_record_from_parts(
+        self.record(
             token,
-            proof,
-            &action_preimage,
-            ready.authorization().and_then(|a| a.governance()),
-            ready.bridge(),
-        );
-
-        let path = self.record_path(token);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                MprdError::ExecutionError(format!("Failed to create audit dir: {}", e))
-            })?;
-        }
-
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Ok(ExecutionResult {
-                    success: true,
-                    message: Some(format!("Already recorded: {}", path.display())),
-                });
-            }
-            Err(e) => {
-                return Err(MprdError::ExecutionError(format!(
-                    "Failed to create audit record: {}",
-                    e
-                )));
-            }
-        };
-
-        let json = serde_json::to_vec(&record)
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to serialize record: {}", e)))?;
-        file.write_all(&json)
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to write: {}", e)))?;
-        file.write_all(b"\n")
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to write: {}", e)))?;
-        file.flush()
-            .map_err(|e| MprdError::ExecutionError(format!("Failed to flush: {}", e)))?;
-
-        Ok(ExecutionResult {
-            success: true,
-            message: Some(format!("Recorded to {}", path.display())),
-        })
+            audit_record_from_parts(
+                token,
+                ready.proof(),
+                ready.boundary().chosen_action_preimage(),
+                ready.authorization().and_then(|a| a.governance()),
+                ready.bridge(),
+            ),
+        )
     }
 }
 
@@ -2927,5 +2863,101 @@ mod tests {
             barriers[0].resolution_kind,
             Some(CommittedHttpEffectBarrierResolutionKind::Automatic)
         );
+    }
+
+    #[test]
+    fn file_replay_rejects_partial_or_different_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dummy_token();
+        let proof = dummy_proof();
+        let bundle = verified(&token, &proof);
+        let exec = IdempotentFileExecutor::new(dir.path()).unwrap();
+        exec.execute(&bundle).unwrap();
+        let path = exec.record_path(&token);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["state_hash"] = serde_json::json!("changed");
+        for bad in [serde_json::to_vec(&record).unwrap(), vec![], b"{".to_vec()] {
+            fs::write(&path, &bad).unwrap();
+            let reopened = IdempotentFileExecutor::new(dir.path()).unwrap();
+            assert!(reopened.execute(&bundle).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn file_concurrent_publication_has_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = IdempotentFileExecutor::new(dir.path()).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let wins = thread::scope(|scope| {
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let token = dummy_token();
+                        let proof = dummy_proof();
+                        barrier.wait();
+                        let result = exec.execute(&verified(&token, &proof)).unwrap();
+                        assert!(result.success);
+                        result.message.unwrap().starts_with("Recorded to")
+                    })
+                })
+                .collect();
+            tasks
+                .into_iter()
+                .map(|t| usize::from(t.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(wins, 1);
+        let _: AuditRecord =
+            serde_json::from_slice(&fs::read(exec.record_path(&dummy_token())).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn http_uncertainty_stays_pending_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, hits, server) = spawn_fixed_http_server(1, "not a response");
+        let config = HttpExecutorConfig {
+            base_url,
+            effect_journal_root: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let exec = IdempotentHttpExecutor::new(config.clone()).unwrap();
+        let token = dummy_token();
+        let mut proof = dummy_proof();
+        proof.risc0_receipt = vec![42; MAX_HTTP_EFFECT_BARRIER_BYTES as usize + 1];
+        let bundle = verified(&token, &proof);
+        assert!(exec
+            .execute(&bundle)
+            .unwrap_err()
+            .to_string()
+            .contains("uncertain"));
+        server.join().unwrap();
+        let pending = list_pending_http_effect_barriers(dir.path()).unwrap();
+        assert_eq!(pending.len(), 1);
+        let restart = IdempotentHttpExecutor::new(config).unwrap();
+        assert!(restart
+            .execute(&bundle)
+            .unwrap_err()
+            .to_string()
+            .contains("manual resolution"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn http_corrupt_commit_is_neither_success_nor_permission_to_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec = IdempotentHttpExecutor::new(HttpExecutorConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            effect_journal_root: Some(dir.path().to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let token = dummy_token();
+        let proof = dummy_proof();
+        fs::create_dir_all(exec.journal_base_dir(&token)).unwrap();
+        fs::write(exec.committed_path(&token), b"{}").unwrap();
+        assert!(exec.execute(&verified(&token, &proof)).is_err());
+        assert!(!exec.pending_path(&token).exists());
     }
 }

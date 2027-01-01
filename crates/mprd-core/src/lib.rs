@@ -10,7 +10,9 @@ pub mod components;
 pub mod config;
 pub mod crypto;
 pub mod decision_log;
+pub mod dispatch_kernel;
 pub mod egress;
+pub mod execution_laws;
 pub mod fee_router;
 pub mod hash;
 pub mod limits;
@@ -162,6 +164,25 @@ pub struct Decision {
     pub chosen_action: CandidateAction,
     pub policy_hash: PolicyHash,
     pub decision_commitment: Hash32,
+}
+
+impl Decision {
+    // Construct the decision and its local audit commitment together. This
+    // hash and the guest journal commitment cover different public data.
+    fn selected(
+        policy_hash: PolicyHash,
+        chosen_index: usize,
+        chosen_action: CandidateAction,
+    ) -> Self {
+        let mut result = Self {
+            policy_hash,
+            chosen_index,
+            chosen_action,
+            decision_commitment: Hash32([0; 32]),
+        };
+        result.decision_commitment = hash::hash_decision(&result);
+        result
+    }
 }
 
 /// Minimal token that executors consume, binding policy, state and action.
@@ -1912,7 +1933,11 @@ pub fn execution_boundary_witness_v1(
 
     let (action_type, params, _score) =
         validation::decode_candidate_preimage_v1(&proof.chosen_action_preimage)?;
-    validation::validate_action_schema_v1(&action_type, &params)?;
+    if action_type == tau::ENQUEUE && token.policy_hash == tau::dispatch_policy_hash() {
+        tau::queue_item(&params)?;
+    } else {
+        validation::validate_action_schema_v1(&action_type, &params)?;
+    }
 
     Ok(ExecutionBoundaryWitnessV1 {
         chosen_action_preimage: proof.chosen_action_preimage.clone(),
@@ -2386,15 +2411,11 @@ impl Selector for DefaultSelector {
         let chosen_index =
             best_index.ok_or_else(|| MprdError::SelectionFailed("no allowed candidates".into()))?;
 
-        let chosen_action = candidates[chosen_index].clone();
-        let decision_commitment = Hash32([0u8; 32]);
-
-        Ok(Decision {
+        Ok(Decision::selected(
+            *policy_hash,
             chosen_index,
-            chosen_action,
-            policy_hash: *policy_hash,
-            decision_commitment,
-        })
+            candidates[chosen_index].clone(),
+        ))
     }
 }
 

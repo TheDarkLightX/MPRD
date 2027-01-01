@@ -42,7 +42,7 @@ pub struct CompositionVerifier {
     /// Path to Tau binary.
     tau_binary: std::path::PathBuf,
     /// Timeout for Tau calls.
-    _timeout: Duration,
+    timeout: Duration,
 }
 
 /// Validate that a WFF string is safe to pass to Tau.
@@ -51,8 +51,8 @@ pub struct CompositionVerifier {
 ///
 /// This prevents command injection by ensuring the WFF only contains
 /// characters expected in Tau formulas.
-fn validate_wff(wff: &str) -> Result<(), KrrError> {
-    if wff.is_empty() {
+pub fn validate_wff(wff: &str) -> Result<(), KrrError> {
+    if wff.trim().is_empty() {
         return Err(KrrError::ParseError("WFF cannot be empty".into()));
     }
 
@@ -63,13 +63,26 @@ fn validate_wff(wff: &str) -> Result<(), KrrError> {
         )));
     }
 
+    // Each fragment must stay inside its own parentheses when conjoined.
+    let mut depth = 0usize;
+    for byte in wff.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return Err(KrrError::ParseError("Unmatched ')'".into())),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(KrrError::ParseError("Unmatched '('".into()));
+    }
     // SECURITY: Whitelist approach - only allow known-safe characters
     for (i, c) in wff.chars().enumerate() {
         let allowed = c.is_ascii_alphanumeric()
             || matches!(
                 c,
                 ' ' | '\t'      // Whitespace (no newlines!)
-                | '#'           // Bitvector prefix
+                | ':' | '{' | '}' | '?' | ',' | '\'' // Types and selectors
                 | '(' | ')'     // Grouping
                 | '[' | ']'     // Bitvector notation
                 | '<' | '>' | '=' | '!'  // Comparison/negation
@@ -88,7 +101,9 @@ fn validate_wff(wff: &str) -> Result<(), KrrError> {
     }
 
     // SECURITY: Explicitly reject dangerous patterns
-    let dangerous_patterns = ["quit", "exit", "load", "save", "exec", "system"];
+    let dangerous_patterns = [
+        "quit", "exit", "load", "save", "exec", "system", "//", "/*", "*/",
+    ];
 
     let wff_lower = wff.to_lowercase();
     for pattern in dangerous_patterns {
@@ -108,7 +123,7 @@ impl CompositionVerifier {
     pub fn new(tau_binary: impl Into<std::path::PathBuf>) -> Self {
         CompositionVerifier {
             tau_binary: tau_binary.into(),
-            _timeout: Duration::from_millis(500),
+            timeout: Duration::from_secs(5),
         }
     }
 
@@ -116,7 +131,7 @@ impl CompositionVerifier {
     pub fn with_timeout(tau_binary: impl Into<std::path::PathBuf>, timeout: Duration) -> Self {
         CompositionVerifier {
             tau_binary: tau_binary.into(),
-            _timeout: timeout,
+            timeout,
         }
     }
 
@@ -132,6 +147,9 @@ impl CompositionVerifier {
             return Ok(ConsistencyResult::Consistent);
         }
 
+        for policy in policies {
+            validate_wff(&policy.wff)?;
+        }
         // Conjoin all policies
         let combined_wff = self.conjoin_policies(policies);
 
@@ -161,6 +179,8 @@ impl CompositionVerifier {
     /// Returns true if every action allowed by A is also allowed by B.
     /// (A ⊆ B iff (A ∧ ¬B) is unsatisfiable)
     pub fn subsumes(&self, a: &PolicyConstraint, b: &PolicyConstraint) -> Result<bool, KrrError> {
+        validate_wff(&a.wff)?;
+        validate_wff(&b.wff)?;
         // A subsumes B iff (A && !B) is unsatisfiable
         let wff = format!("({}) && !({})", a.wff, b.wff);
         Ok(!self.is_satisfiable(&wff)?)
@@ -178,15 +198,10 @@ impl CompositionVerifier {
             return Ok(BackwardCompatResult::Compatible);
         }
 
-        // Find an example that new allows but old doesn't
-        let diff_wff = format!("({}) && !({})", new.wff, old.wff);
-        if self.is_satisfiable(&diff_wff)? {
-            return Ok(BackwardCompatResult::Breaking {
-                explanation: "New policy allows actions that old policy rejected".into(),
-            });
-        }
-
-        Ok(BackwardCompatResult::Compatible)
+        // A failed subsumption check already proves the difference is nonempty.
+        Ok(BackwardCompatResult::Breaking {
+            explanation: "New policy allows actions that old policy rejected".into(),
+        })
     }
 
     /// Conjoin multiple policy WFFs.
@@ -203,69 +218,49 @@ impl CompositionVerifier {
     /// # Security
     /// - Validates WFF before execution to prevent command injection
     /// - Fails closed on any unexpected output or error
-    fn is_satisfiable(&self, wff: &str) -> Result<bool, KrrError> {
-        use std::io::Write;
+    pub fn is_satisfiable(&self, wff: &str) -> Result<bool, KrrError> {
         use std::process::{Command, Stdio};
-
-        // SECURITY: Validate WFF before execution
+        use wait_timeout::ChildExt;
         validate_wff(wff)?;
-
-        let script = format!("solve {}\nquit\n", wff);
-
+        // Tau 0.8.6 returns a truth value for sat. "solve" may print witnesses.
         let mut child = Command::new(&self.tau_binary)
-            .stdin(Stdio::piped())
+            .args(["-q", "-b", "false", "-S", "error", "-e"])
+            .arg(format!("sat ({wff})."))
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| KrrError::TmlError(format!("Failed to spawn tau: {}", e)))?;
-
-        {
-            let stdin = child
-                .stdin
-                .as_mut()
-                .ok_or_else(|| KrrError::TmlError("No stdin".into()))?;
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|e| KrrError::TmlError(format!("Write failed: {}", e)))?;
+            .map_err(|e| KrrError::TmlError(format!("Failed to spawn tau: {e}")))?;
+        // A valid reply fits in a single pipe buffer. A noisy subprocess filling
+        // either pipe hits this deadline and is reaped without trusting a prefix.
+        match child.wait_timeout(self.timeout) {
+            Ok(Some(_)) => (),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(KrrError::TmlError(match result {
+                    Err(e) => format!("Tau wait failed: {e}"),
+                    _ => format!("Tau timed out after {:?}", self.timeout),
+                }));
+            }
         }
-
         let output = child
             .wait_with_output()
-            .map_err(|e| KrrError::TmlError(format!("Wait failed: {}", e)))?;
-
-        // SECURITY: Fail closed on non-zero exit
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            .map_err(|e| KrrError::TmlError(format!("Wait failed: {e}")))?;
+        if !output.status.success()
+            || !output.stderr.is_empty()
+            || output.stdout.len() > MAX_OUTPUT_BYTES
+        {
             return Err(KrrError::TmlError(format!(
-                "Tau failed with status {}: {}",
-                output.status, stderr
+                "Tau query failed ({})",
+                output.status
             )));
         }
-
-        // SECURITY: Bound output size
-        if output.stdout.len() > MAX_OUTPUT_BYTES {
-            return Err(KrrError::TmlError(format!(
-                "Tau output exceeded {} bytes",
-                MAX_OUTPUT_BYTES
-            )));
+        match output.stdout.trim_ascii() {
+            b"%1: T" => Ok(true),
+            b"%1: F" => Ok(false),
+            _ => Err(KrrError::TmlError("Expected one Tau Boolean result".into())),
         }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-
-        // Parse Tau output - fail closed on unexpected output
-        if stdout.contains("solution:") || stdout.contains("solution: {") {
-            // Has a solution = satisfiable
-            return Ok(true);
-        }
-        if stdout.contains("no solution") || stdout.contains("unsat") {
-            return Ok(false);
-        }
-
-        // SECURITY: Fail closed on unexpected output
-        Err(KrrError::TmlError(format!(
-            "Unexpected tau output (fail closed): {}",
-            &stdout[..stdout.len().min(200)]
-        )))
     }
 
     /// Find minimal conflicting subset using delta debugging.
@@ -282,8 +277,8 @@ impl CompositionVerifier {
         // Oracle: returns true if policies conflict (unsatisfiable)
         // SECURITY: Fail-closed on Tau errors - we cannot assume satisfiable on error
         let oracle = |subset: &[&PolicyConstraint]| -> bool {
-            if subset.len() < 2 {
-                return false; // Single policy can't conflict with itself
+            if subset.is_empty() {
+                return false; // The empty conjunction is true.
             }
 
             // If we've already encountered an error, abort further oracle calls
@@ -338,29 +333,25 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn tau_path() -> Option<PathBuf> {
-        let paths = [
-            "external/tau-lang/build-Release/tau",
-            "../external/tau-lang/build-Release/tau",
-        ];
-        for p in paths {
-            if std::path::Path::new(p).exists() {
-                return Some(PathBuf::from(p));
-            }
-        }
-        None
+    fn tau_path() -> PathBuf {
+        std::env::var_os("TAU_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "tau".into())
     }
 
     #[test]
-    #[ignore] // Requires tau binary
+    fn validates_each_composed_fragment() {
+        for invalid in ["1 = 1. sat F", "1 = 1 #", "1 = 1) || (1 = 1", "1 = 1 // x"] {
+            assert!(validate_wff(invalid).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Tau 0.8.6 on PATH or TAU_BIN"]
     fn test_consistent_policies() {
-        let Some(tau) = tau_path() else {
-            eprintln!("Skipping: tau binary not found");
-            return;
-        };
-
-        let verifier = CompositionVerifier::new(tau);
-
+        let verifier = CompositionVerifier::new(tau_path());
+        assert!(verifier.is_satisfiable("x:sbf = 1").unwrap());
+        assert!(verifier.is_satisfiable("1 = ").is_err());
         let policies = vec![
             PolicyConstraint {
                 id: PolicyId("p1".into()),
@@ -377,15 +368,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // Requires tau binary
+    #[ignore = "requires Tau 0.8.6 on PATH or TAU_BIN"]
     fn test_conflicting_policies() {
-        let Some(tau) = tau_path() else {
-            eprintln!("Skipping: tau binary not found");
-            return;
-        };
-
-        let verifier = CompositionVerifier::new(tau);
-
+        let verifier = CompositionVerifier::new(tau_path());
         let policies = vec![
             PolicyConstraint {
                 id: PolicyId("p1".into()),
@@ -398,6 +383,15 @@ mod tests {
         ];
 
         let result = verifier.check_consistency(&policies).unwrap();
-        assert!(matches!(result, ConsistencyResult::Conflict { .. }));
+        let ConsistencyResult::Conflict {
+            conflicting_policies,
+            ..
+        } = result
+        else {
+            panic!("expected a conflict");
+        };
+        assert_eq!(conflicting_policies, vec![PolicyId("p2".into())]);
+        assert!(verifier.subsumes(&policies[1], &policies[0]).unwrap());
+        assert!(!verifier.subsumes(&policies[0], &policies[1]).unwrap());
     }
 }

@@ -6,15 +6,13 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 use mprd_risc0_shared::{
-    action_encoding_id_v1, compute_decision_commitment_v3, hash_candidate_preimage_v1,
-    hash_candidate_set_preimage_v1, hash_state_preimage_v1, limits_hash,
-    policy_exec_kind_tau_compiled_id_v1, policy_exec_version_id_v1, state_encoding_id_v1,
-    tau_compiled_policy_hash_v1, tcv_key_hash_v1, decode_compiled_tau_policy_v1,
-    tcv_eval_circuit_bitset_v1_validated,
-    CompiledTauPolicyV1, TcvArithOpV1, TcvGateTypeV1, TcvOperandSourceV1, TcvValueKindV1,
-    GuestJournalV3, JOURNAL_VERSION, TauCompiledGuestInputV3,
-    MAX_CANDIDATE_PREIMAGE_BYTES_V1, MAX_CANDIDATES_V1, MAX_STATE_PREIMAGE_BYTES_V1,
-    MAX_TCV_COMPILED_POLICY_BYTES_V1,
+    action_encoding_id_v1, compute_decision_commitment_v3, decode_compiled_tau_policy_v1,
+    hash_candidate_preimage_v1, hash_candidate_set_preimage_v1, hash_state_preimage_v1,
+    limits_hash, policy_exec_kind_tau_compiled_id_v1, policy_exec_version_id_v1,
+    state_encoding_id_v1, tau_compiled_policy_hash_v1, tcv_eval_circuit_bitset_v1_validated,
+    tcv_key_hash_v1, CompiledTauPolicyV1, GuestJournalV3, TauCompiledGuestInputV3, TcvArithOpV1,
+    TcvGateTypeV1, TcvOperandSourceV1, TcvValueKindV1, JOURNAL_VERSION, MAX_CANDIDATES_V1,
+    MAX_CANDIDATE_PREIMAGE_BYTES_V1, MAX_STATE_PREIMAGE_BYTES_V1, MAX_TCV_COMPILED_POLICY_BYTES_V1,
     MAX_TCV_PREDICATES_V1,
 };
 use risc0_zkvm::guest::env;
@@ -121,7 +119,11 @@ fn parse_required_u64_from_kv_preimage(
                     }
                     let b = fields_only[o] != 0;
                     o += 1;
-                    if b { 1 } else { 0 }
+                    if b {
+                        1
+                    } else {
+                        0
+                    }
                 }
                 _ => return None,
             };
@@ -151,7 +153,8 @@ fn parse_candidate_preimage(
     read_len_prefixed_bytes(candidate_preimage, &mut o)?;
     // score
     let score = read_i64_le(candidate_preimage, &mut o)?;
-    let values = parse_required_u64_from_kv_preimage(&candidate_preimage[o..], required_param_key_hashes)?;
+    let values =
+        parse_required_u64_from_kv_preimage(&candidate_preimage[o..], required_param_key_hashes)?;
     Some((score, values))
 }
 
@@ -164,8 +167,20 @@ fn eval_predicates(
 ) -> Option<Vec<bool>> {
     let mut out: Vec<bool> = Vec::with_capacity(policy.predicates.len());
     for p in &policy.predicates {
-        let left = eval_operand_u64(&p.left, state_required, state_values, candidate_required, candidate_values)?;
-        let right = eval_operand_u64(&p.right, state_required, state_values, candidate_required, candidate_values)?;
+        let left = eval_operand_u64(
+            &p.left,
+            state_required,
+            state_values,
+            candidate_required,
+            candidate_values,
+        )?;
+        let right = eval_operand_u64(
+            &p.right,
+            state_required,
+            state_values,
+            candidate_required,
+            candidate_values,
+        )?;
         let res = match p.op {
             TcvArithOpV1::LessThan => left < right,
             TcvArithOpV1::LessThanEq => left <= right,
@@ -193,8 +208,12 @@ fn eval_operand_u64(
 
     match path.source {
         TcvOperandSourceV1::Constant => Some(u64::from_le_bytes(path.constant_value)),
-        TcvOperandSourceV1::State => lookup_required_u64(state_required, state_values, path.key_hash),
-        TcvOperandSourceV1::Candidate => lookup_required_u64(candidate_required, candidate_values, path.key_hash),
+        TcvOperandSourceV1::State => {
+            lookup_required_u64(state_required, state_values, path.key_hash)
+        }
+        TcvOperandSourceV1::Candidate => {
+            lookup_required_u64(candidate_required, candidate_values, path.key_hash)
+        }
     }
 }
 
@@ -337,8 +356,20 @@ fn eval_predicates_for_candidate(
 
     for i in 0..policy.predicates.len() {
         let p = &policy.predicates[i];
-        let left = eval_operand_u64(&p.left, state_required, state_values, candidate_required, candidate_values)?;
-        let right = eval_operand_u64(&p.right, state_required, state_values, candidate_required, candidate_values)?;
+        let left = eval_operand_u64(
+            &p.left,
+            state_required,
+            state_values,
+            candidate_required,
+            candidate_values,
+        )?;
+        let right = eval_operand_u64(
+            &p.right,
+            state_required,
+            state_values,
+            candidate_required,
+            candidate_values,
+        )?;
         tmp[i] = match p.op {
             TcvArithOpV1::LessThan => left < right,
             TcvArithOpV1::LessThanEq => left <= right,
@@ -352,7 +383,7 @@ fn eval_predicates_for_candidate(
 }
 
 fn main() {
-    let input: TauCompiledGuestInputV3 = env::read();
+    let input: TauCompiledGuestInputV3 = mprd_risc0_shared::read_witness();
 
     if input.policy_exec_kind_id != policy_exec_kind_tau_compiled_id_v1()
         || input.policy_exec_version_id != policy_exec_version_id_v1()
@@ -368,7 +399,8 @@ fn main() {
     if input.state_preimage.len() > MAX_STATE_PREIMAGE_BYTES_V1 {
         panic!("state_preimage too large");
     }
-    if input.candidates_preimages.is_empty() || input.candidates_preimages.len() > MAX_CANDIDATES_V1 {
+    if input.candidates_preimages.is_empty() || input.candidates_preimages.len() > MAX_CANDIDATES_V1
+    {
         panic!("invalid candidate count");
     }
     if input
@@ -512,5 +544,7 @@ fn main() {
     };
 
     journal.decision_commitment = compute_decision_commitment_v3(&journal);
-    env::commit(&journal);
+    // One write, byte-for-byte the same RISC Zero journal ABI.
+    let words = mprd_risc0_shared::journal_words_v3(&journal);
+    env::commit_slice(&words);
 }

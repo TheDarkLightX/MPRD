@@ -1,12 +1,18 @@
 #![no_std]
 
 extern crate alloc;
+pub mod mpb_frame;
 #[cfg(test)]
 extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
+// The MPB guest uses the VM's SHA-256 provider. The host independently
+// computes every commitment with sha2 over the same canonical byte streams.
+#[cfg(all(target_os = "zkvm", feature = "guest-sha"))]
+use risc0_zkvm::sha::rust_crypto::{Digest, Sha256};
+#[cfg(not(all(target_os = "zkvm", feature = "guest-sha")))]
 use sha2::{Digest, Sha256};
 
 pub type Id32 = [u8; 32];
@@ -1051,6 +1057,56 @@ fn update_decision_commitment_common_v1_fields(
     hasher.update(fields.nonce_or_tx_hash);
     hasher.update(fields.chosen_index.to_le_bytes());
     hasher.update([fields.allowed as u8]);
+}
+
+/// Word-framed private witnesses for the membership and Tau methods.
+/// Covers the maximum Tau policy, state, 64 candidate preimages and overhead.
+pub const MAX_WITNESS_WORDS: usize = 2 * 1024 * 1024;
+
+#[cfg(all(target_os = "zkvm", feature = "guest-sha"))]
+pub fn read_witness<T: serde::de::DeserializeOwned>() -> T {
+    use risc0_zkvm::guest::env;
+    let mut len = [0u32];
+    env::read_slice(&mut len);
+    let n = len[0] as usize;
+    assert!(n > 0 && n <= MAX_WITNESS_WORDS);
+    let mut words = vec![0u32; n];
+    env::read_slice(&mut words);
+    risc0_zkvm::serde::from_slice(&words).expect("invalid private witness")
+}
+
+/// The fixed-width RISC Zero serde encoding of a V3 journal, as one write.
+/// Each byte of a fixed array is a separate little-endian word. Check this
+/// against the actual SDK codec in the release differential suite.
+pub fn journal_words_v3(j: &GuestJournalV3) -> [u32; 455] {
+    let mut out = [0u32; 455];
+    fn put(dst: &mut [u32], src: &Id32) {
+        for (d, &x) in dst.iter_mut().zip(src) {
+            *d = x as u32;
+        }
+    }
+    out[0] = j.journal_version;
+    put(&mut out[1..33], &j.policy_hash);
+    put(&mut out[33..65], &j.policy_exec_kind_id);
+    put(&mut out[65..97], &j.policy_exec_version_id);
+    put(&mut out[97..129], &j.state_encoding_id);
+    put(&mut out[129..161], &j.action_encoding_id);
+    out[161] = j.policy_epoch as u32;
+    out[162] = (j.policy_epoch >> 32) as u32;
+    put(&mut out[163..195], &j.registry_root);
+    put(&mut out[195..227], &j.state_source_id);
+    out[227] = j.state_epoch as u32;
+    out[228] = (j.state_epoch >> 32) as u32;
+    put(&mut out[229..261], &j.state_attestation_hash);
+    put(&mut out[261..293], &j.state_hash);
+    put(&mut out[293..325], &j.candidate_set_hash);
+    put(&mut out[325..357], &j.chosen_action_hash);
+    put(&mut out[357..389], &j.limits_hash);
+    put(&mut out[389..421], &j.nonce_or_tx_hash);
+    out[421] = j.chosen_index;
+    out[422] = u32::from(j.allowed);
+    put(&mut out[423..455], &j.decision_commitment);
+    out
 }
 
 #[cfg(test)]

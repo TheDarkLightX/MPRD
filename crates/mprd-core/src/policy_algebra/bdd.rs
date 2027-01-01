@@ -232,7 +232,16 @@ fn compile_main_allow_neutral(
             let not_a = b.apply_not(a)?;
             let not_n = b.apply_not(n)?;
             let deny_soft = b.apply(Op::And, not_a, not_n)?;
-            Ok((deny_soft, n))
+            // Even atoms skipped by Boolean short-circuiting are observable.
+            let mut present = BddId::TRUE;
+            for atom in p.atoms() {
+                let bit = b.var(&bit_present_name(&atom, limits)?)?;
+                present = b.apply(Op::And, present, bit)?;
+            }
+            Ok((
+                b.apply(Op::And, present, deny_soft)?,
+                b.apply(Op::And, present, n)?,
+            ))
         }
         PolicyExpr::All(children) => {
             // All returns Allow iff no child is DenySoft.
@@ -265,19 +274,14 @@ fn compile_main_allow_neutral(
                 )));
             }
             let kk = *k as usize;
+            if let Some(root) = b.atom_threshold(children, kk, limits)? {
+                return Ok((root, BddId::FALSE));
+            }
             let mut dp: Vec<BddId> = vec![BddId::FALSE; kk + 1];
             dp[0] = BddId::TRUE;
-            for ch in children {
+            for (index, ch) in children.iter().enumerate() {
                 let (a, _) = compile_main_allow_neutral(b, ch, limits)?;
-                let not_a = b.apply_not(a)?;
-                let mut next = dp.clone();
-                for j in (1..=kk).rev() {
-                    let t1 = b.apply(Op::And, a, dp[j - 1])?;
-                    let t2 = b.apply(Op::And, not_a, dp[j])?;
-                    next[j] = b.apply(Op::Or, t1, t2)?;
-                }
-                next[0] = BddId::TRUE;
-                dp = next;
+                b.add_threshold_vote(&mut dp, a, index + 1)?;
             }
             Ok((dp[kk], BddId::FALSE))
         }
@@ -349,7 +353,11 @@ fn lower_to_presence_bits(expr: &PolicyExpr, limits: PolicyLimits) -> Result<Pol
             PolicyExpr::Not(p) => {
                 // `DenyIf` under `Not` is rejected by outer validation. Still, force False
                 // semantics if it were present.
-                PolicyExpr::not(lower_main(p, DenyIfValue::False, limits)?)
+                let mut terms = vec![PolicyExpr::not(lower_main(p, DenyIfValue::False, limits)?)];
+                for atom in p.atoms() {
+                    terms.push(PolicyExpr::Atom(bit_present_name(&atom, limits)?));
+                }
+                PolicyExpr::all(terms, limits)?
             }
             PolicyExpr::All(children) => {
                 let mut out = Vec::with_capacity(children.len());
@@ -893,6 +901,62 @@ impl BddBuilder {
         Ok(out)
     }
 
+    /// Compile a threshold of positive signals directly in the builder's
+    /// fixed (presence, value) order. Repeated signals carry integer weight.
+    /// Other expressions keep the general Boolean apply algorithm.
+    fn atom_threshold(
+        &mut self,
+        children: &[PolicyExpr],
+        k: usize,
+        limits: PolicyLimits,
+    ) -> Result<Option<BddId>> {
+        let mut weights = BTreeMap::new();
+        for child in children {
+            let PolicyExpr::Atom(a) = child else {
+                return Ok(None);
+            };
+            let p = self.var_index.get(&bit_present_name(a, limits)?).copied();
+            let v = self.var_index.get(&bit_value_name(a, limits)?).copied();
+            let (Some(p), Some(v)) = (p, v) else {
+                return Ok(None);
+            };
+            if p.0.checked_add(1) != Some(v.0) {
+                return Ok(None);
+            }
+            *weights.entry((p, v)).or_insert(0usize) += 1;
+        }
+        // Process the suffix first. dp[j] answers "need j more yes votes".
+        // An absent value follows the no branch regardless of its value bit.
+        let mut dp = vec![BddId::FALSE; k + 1];
+        dp[0] = BddId::TRUE;
+        let mut suffix = 0;
+        for ((p, v), weight) in weights.into_iter().rev() {
+            suffix += weight;
+            let prefix = children.len() - suffix;
+            // The prefix can contribute at most 'prefix' votes. Larger
+            // deficits than the entire suffix are already false.
+            let first = k.saturating_sub(prefix).max(1);
+            for j in (first..=k.min(suffix)).rev() {
+                let no = dp[j];
+                let yes = dp[j.saturating_sub(weight)];
+                let value = self.mk(v, no, yes)?;
+                dp[j] = self.mk(p, no, value)?;
+            }
+        }
+        Ok(Some(dp[k]))
+    }
+
+    // dp[j] = at least j votes. Descend so each vote counts once, and
+    // skip unreachable counts. dp[j] implies dp[j-1], so the old higher
+    // count can be retained unconditionally (see threshold_step in Lean).
+    fn add_threshold_vote(&mut self, dp: &mut [BddId], vote: BddId, seen: usize) -> Result<()> {
+        for j in (1..=seen.min(dp.len() - 1)).rev() {
+            let gained = self.apply(Op::And, vote, dp[j - 1])?;
+            dp[j] = self.apply(Op::Or, dp[j], gained)?;
+        }
+        Ok(())
+    }
+
     fn compile_expr(&mut self, expr: &PolicyExpr) -> Result<BddId> {
         match expr {
             PolicyExpr::True => Ok(BddId::TRUE),
@@ -933,19 +997,9 @@ impl BddBuilder {
                 let kk = *k as usize;
                 let mut dp: Vec<BddId> = vec![BddId::FALSE; kk + 1];
                 dp[0] = BddId::TRUE;
-                for ch in children {
-                    let c = self.compile_expr(ch)?;
-                    let not_c = self.apply_not(c)?;
-                    let mut next = dp.clone();
-                    // next[j] = (c ∧ dp[j-1]) ∨ (¬c ∧ dp[j])
-                    for j in (1..=kk).rev() {
-                        let t1 = self.apply(Op::And, c, dp[j - 1])?;
-                        let t2 = self.apply(Op::And, not_c, dp[j])?;
-                        next[j] = self.apply(Op::Or, t1, t2)?;
-                    }
-                    // j=0: at least 0 is always true regardless of c
-                    next[0] = BddId::TRUE;
-                    dp = next;
+                for (index, ch) in children.iter().enumerate() {
+                    let a = self.compile_expr(ch)?;
+                    self.add_threshold_vote(&mut dp, a, index + 1)?;
                 }
                 Ok(dp[kk])
             }
@@ -1001,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn semantic_hash_collapses_tautology_even_when_structural_hash_differs() {
+    fn semantic_hash_distinguishes_total_input_tautology_on_partial_signals() {
         let limits = lim();
         let a = PolicyExpr::atom("a", limits).unwrap();
         let b = PolicyExpr::atom("b", limits).unwrap();
@@ -1021,10 +1075,13 @@ mod tests {
         assert_ne!(canon_true.bytes_v1(), canon_taut.bytes_v1());
         assert_ne!(canon_true.hash_v1(), canon_taut.hash_v1());
 
-        // Semantic hash via ROBDD must agree.
+        // With a missing, all three branches deny.
         let h_true = policy_semantic_hash_robdd_v1(canon_true.expr(), limits).unwrap();
         let h_taut = policy_semantic_hash_robdd_v1(canon_taut.expr(), limits).unwrap();
-        assert_eq!(h_true, h_taut);
+        assert_ne!(h_true, h_taut);
+        let bdd = compile_allow_robdd(canon_taut.expr(), limits).unwrap();
+        assert!(!bdd.eval(|_| false));
+        assert!(bdd.eval(|_| true));
     }
 
     #[test]
@@ -1038,13 +1095,18 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_eliminates_tautology_when_no_deny_if() {
+    fn excluded_middle_is_exactly_the_presence_bit_for_one_atom() {
         let limits = lim();
         let a = PolicyExpr::atom("a", limits).unwrap();
         let not_a = PolicyExpr::not(a.clone());
         let taut = PolicyExpr::any(vec![a, not_a], limits).unwrap();
         let canon = crate::policy_algebra::canon::CanonicalPolicy::new(taut, limits).unwrap();
-        assert_eq!(*canon.expr(), PolicyExpr::True);
+        let bdd = compile_allow_robdd(canon.expr(), limits).unwrap();
+        for p in [false, true] {
+            for v in [false, true] {
+                assert_eq!(bdd.eval(|a| if a.as_str() == "p_a" { p } else { v }), p);
+            }
+        }
     }
 
     #[test]
@@ -1191,6 +1253,74 @@ mod tests {
                 false
             });
             assert_eq!(allowed_bdd, *want);
+        }
+    }
+
+    #[test]
+    fn threshold_reaches_the_full_64_input_limit_without_raising_the_node_budget() {
+        let limits = lim();
+        let xs: Vec<_> = (0..64)
+            .map(|i| PolicyExpr::atom(format!("s{i:02}"), limits).unwrap())
+            .collect();
+        for k in 2..64usize {
+            let t = PolicyExpr::threshold(k as u16, xs.clone(), limits).unwrap();
+            let bdd = compile_allow_robdd(&t, limits).unwrap();
+            assert_eq!(bdd.nodes.len(), 2 * k * (65 - k));
+            for count in 0..=64usize {
+                for missing in [true, false] {
+                    assert_eq!(
+                        bdd.eval(|bit| {
+                            let name = bit.as_str();
+                            let yes = name[3..].parse::<usize>().unwrap() < count;
+                            if name.starts_with("p_") {
+                                yes || !missing
+                            } else {
+                                yes || missing
+                            }
+                        }),
+                        count >= k
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_threshold_matches_the_evaluator_for_every_partial_context() {
+        let limits = lim();
+        // Different lengths exercise canonical child order versus the builder order.
+        let names = ["z", "alpha", "bb", "a"];
+        let domain = [Tri::Missing, Tri::False, Tri::True];
+        for weights in [[2, 1, 3, 2], [1, 1, 1, 1], [4, 2, 1, 5]] {
+            let mut xs = Vec::new();
+            for (name, w) in names.into_iter().zip(weights) {
+                xs.extend(std::iter::repeat_n(
+                    PolicyExpr::atom(name, limits).unwrap(),
+                    w,
+                ));
+            }
+            for k in 0..=xs.len() {
+                let t = PolicyExpr::threshold(k as u16, xs.clone(), limits).unwrap();
+                let bdd = compile_allow_robdd(&t, limits).unwrap();
+                for mut word in 0..81 {
+                    let row = names.map(|name| {
+                        let x = domain[word % 3];
+                        word /= 3;
+                        (name, x)
+                    });
+                    let ctx = ctx_from_tri(&row);
+                    let reference = super::super::evaluate(&t, &ctx, limits).unwrap().allowed();
+                    let actual = bdd.eval(|bit| {
+                        let name = bit.as_str();
+                        if let Some(key) = name.strip_prefix("p_") {
+                            ctx.contains_key(key)
+                        } else {
+                            ctx.get(name.strip_prefix("v_").unwrap()) == Some(&true)
+                        }
+                    });
+                    assert_eq!(reference, actual, "{weights:?}, k={k}, {row:?}");
+                }
+            }
         }
     }
 

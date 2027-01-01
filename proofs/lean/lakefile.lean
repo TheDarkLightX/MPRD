@@ -12,6 +12,8 @@ lean_lib MPRDLeanProofs where
     `MPRD_Theorem,
     `MPRD_Alignment_Combined,
     `MPRD_ExecutionLifecycle,
+    `MPRD_LocalDispatch,
+    `MPRD_ProofExecution,
     `MPRD_ExecutionGate,
     `MPRD_ExecutionCommitmentBindings,
     `MPRD_ExecutionBoundary,

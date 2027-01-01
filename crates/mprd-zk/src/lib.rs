@@ -2764,7 +2764,12 @@ mod tests {
         };
 
         let err = attestor
-            .attest(&token, &decision, &state, &[decision.chosen_action.clone()])
+            .attest(
+                &token,
+                &decision,
+                &state,
+                std::slice::from_ref(&decision.chosen_action),
+            )
             .unwrap_err();
         assert!(
             matches!(err, MprdError::InvalidInput(message) if message == "authorized policy missing required policy_source mapping")
@@ -2815,7 +2820,12 @@ mod tests {
         };
 
         let err = attestor
-            .attest(&token, &decision, &state, &[decision.chosen_action.clone()])
+            .attest(
+                &token,
+                &decision,
+                &state,
+                std::slice::from_ref(&decision.chosen_action),
+            )
             .unwrap_err();
         assert!(
             matches!(err, MprdError::InvalidInput(message) if message == "authorized policy missing required policy_source mapping")

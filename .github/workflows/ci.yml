@@ -6,6 +6,14 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   fmt:
     name: cargo fmt --check
@@ -17,7 +25,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.100.1
           components: rustfmt
 
       - name: Cargo cache
@@ -40,7 +48,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.100.1
           components: clippy
 
       - name: Cargo cache
@@ -63,10 +71,43 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.87.0
+          toolchain: 1.100.1
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
 
       - name: Test (gate)
         run: cargo test --workspace --all-targets
+
+  native-tau:
+    name: Native Tau contracts and local execution
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      RISC0_SKIP_BUILD: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install locally and replay contracts
+        run: |
+          set -euo pipefail
+          export MPRD_PREFIX="$RUNNER_TEMP/mprd"
+          bash tools/install-local.sh
+          local_cli="$MPRD_PREFIX/bin/mprd-local"
+          TAU_BIN=$("$local_cli" --tau-bin)
+          export TAU_BIN
+          "$local_cli" policy validate --file policies/execution/mprd_dispatch.tau
+          "$local_cli" policy verify --file examples/dispatch/proposal.wff --cases examples/dispatch/cases.json
+          printf 'always (\n' > "$RUNNER_TEMP/bad.tau"
+          if "$local_cli" policy validate --file "$RUNNER_TEMP/bad.tau"; then exit 1; fi
+          python3 tools/policy/check_tau_contracts.py
+          python3 tools/check_dispatch.py "$local_cli"
+          cargo test --locked -p mprd-zk --test tau_interpreter_output_tests
+          cargo test --locked -p mprd-krr composition::tests -- --ignored

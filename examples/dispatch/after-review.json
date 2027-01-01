@@ -1,0 +1,31 @@
+{
+  "workflow": "release",
+  "step": 1,
+  "previous": "05c03852e29117f1c1a7c8f32e786bc2ab3282a8c6ecfd2f52ed58cdadd4536e",
+  "epoch": 2,
+  "max_risk": 9,
+  "max_cost": 5,
+  "actions": [
+    {
+      "label": "publish",
+      "payload": "Release notes — January 1, 2027\n\nNew in this build\n\n- Review requests and approved releases have separate records.\n- Retrying a completed delivery preserves the original file.\n",
+      "cost": 2,
+      "risk": 9,
+      "approved": true
+    },
+    {
+      "label": "review",
+      "payload": "Review the release notes and record a decision",
+      "cost": 5,
+      "risk": 3,
+      "approved": true
+    },
+    {
+      "label": "preview",
+      "payload": "Prepare an internal preview",
+      "cost": 5,
+      "risk": 3,
+      "approved": true
+    }
+  ]
+}

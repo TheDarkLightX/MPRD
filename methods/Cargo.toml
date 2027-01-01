@@ -5,7 +5,7 @@ edition = "2021"
 description = "MPRD Risc0 guest methods - ELF binaries and image IDs"
 
 [build-dependencies]
-risc0-build = "1.2"
+risc0-build = "=3.0.8"
 
 [dependencies]
 # Empty - this crate only provides the ELF and IMAGE_ID constants

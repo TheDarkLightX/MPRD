@@ -37,7 +37,7 @@ fn components(
     }
 }
 
-fn encode_mpb_artifact(bytecode: &[u8], vars: &[(&str, u8)]) -> Vec<u8> {
+pub(super) fn encode_mpb_artifact(bytecode: &[u8], vars: &[(&str, u8)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
     out.extend_from_slice(bytecode);
@@ -50,7 +50,9 @@ fn encode_mpb_artifact(bytecode: &[u8], vars: &[(&str, u8)]) -> Vec<u8> {
     out
 }
 
-fn valid_trustless_serve_config(tmp: &tempfile::TempDir) -> super::super::MprdConfigFile {
+pub(super) fn valid_trustless_serve_config(
+    tmp: &tempfile::TempDir,
+) -> super::super::MprdConfigFile {
     let registry_key = TokenSigningKey::from_seed(&[0x21; 32]);
     let state_key = TokenSigningKey::from_seed(&[0x22; 32]);
     let token_seed = [0x23; 32];

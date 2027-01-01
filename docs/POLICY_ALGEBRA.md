@@ -50,6 +50,14 @@ This prevents "short-circuit allow" from bypassing a veto.
 
 ---
 
+## Partial inputs and vote thresholds
+
+Negation requires the presence of every signal in its child, including skipped branches. For an atom a, `Any(a, Not(a))` tests presence. If a is missing, `Not(All(a, False))` also denies. The canonicalizer keeps observable signal names inside negations. The decision diagram and v2 Tau emitter include the same presence guard. The v1 emitter and the optional Z3 binary comparison assume complete inputs. Recompile and review policies that were previously simplified using excluded middle or double negation. A previously stored constant cannot reconstruct erased signals.
+
+For a threshold of positive signals, order each presence/value pair together. Read a repeated signal once with weight equal to its multiplicity. The suffix table keeps how many votes are still required. Both an absent signal and a present false signal follow the no branch. A present yes subtracts its full weight, saturating at zero. If the prefix contains at most p votes and the suffix contains at most s, the active deficits lie between max(1, k − p) and min(k, s). All other states are constant or unreachable.
+
+For n distinct votes and interior threshold k this constructs 2k(n − k + 1) nonterminal nodes in the fixed paired order. One way to count is to fix deficit j from 1 through k. There are n − k + 1 cuts that leave enough suffix and prefix votes, and two bit tests per active deficit. Composite children use general Boolean operations. A decision diagram can still exceed its budget for other policy families. General k-of-n diagram compilation does not extend the restricted Tau emitter to arbitrary thresholds.
+
 ## Why “Boolean algebra” laws can fail
 
 Policy Algebra is **not** plain 2-valued Boolean logic once `DenyIf` exists.

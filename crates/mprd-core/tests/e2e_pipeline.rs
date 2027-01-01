@@ -303,7 +303,7 @@ fn e2e_wrong_key_signature_rejected() {
 fn e2e_anti_replay_blocks_duplicate_nonce() {
     let config = AntiReplayConfig {
         max_token_age_ms: 60_000,   // 60 second window
-        nonce_retention_ms: 10_000, // 10 second retention window for this test
+        nonce_retention_ms: 61_001, // retention must outlast age plus future skew
         max_future_skew_ms: 1_000,  // 1 second future tolerance
         max_tracked_nonces: 1_000,
     };

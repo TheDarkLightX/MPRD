@@ -9,38 +9,39 @@
 # Output (out console):
 #   o_accept            : sbf    -- 1 if governance gate accepts the update
 
-i_update_kind       : bv[8] = in console.
-i_profile_app_ok    : sbf   = in console.
-i_profile_safety_ok : sbf   = in console.
-i_link_ok           : sbf   = in console.
+i_update_kind       : bv[8] := in console.
+i_profile_app_ok    : sbf   := in console.
+i_profile_safety_ok : sbf   := in console.
+i_link_ok           : sbf   := in console.
 
-o_accept            : sbf   = out console.
+o_accept            : sbf   := out console.
 
+always (
 (
     # POLICY_TWEAK: app profile only, linkage must be ok
     (
-        (i_update_kind[t] = { #x01 }:bv[8]) &&
+        (i_update_kind[t] = {1}:bv[8]) &&
         (i_profile_app_ok[t] = 1:sbf)      &&
         (i_link_ok[t] = 1:sbf)
     )
     ||
     # SAFETY_RULE_CHANGE: safety profile only, linkage must be ok
     (
-        (i_update_kind[t] = { #x02 }:bv[8]) &&
+        (i_update_kind[t] = {2}:bv[8]) &&
         (i_profile_safety_ok[t] = 1:sbf)    &&
         (i_link_ok[t] = 1:sbf)
     )
     ||
     # AGENT_CAPABILITY_EXPAND: both app and safety profiles must agree, linkage must be ok
     (
-        (i_update_kind[t] = { #x03 }:bv[8]) &&
+        (i_update_kind[t] = {3}:bv[8]) &&
         (i_profile_app_ok[t] = 1:sbf)       &&
         (i_profile_safety_ok[t] = 1:sbf)    &&
         (i_link_ok[t] = 1:sbf)
     )
 )
 ?
-    o_accept[t] = 1:sbf
+    (o_accept[t] = 1)
 :
-    o_accept[t] = 0:sbf
-.
+    (o_accept[t] = 0)
+).

@@ -14,41 +14,40 @@
 # ============================================================================
 
 # Inputs (global rails)
-i_link_ok              : sbf   = in file("inputs/link_ok.in").
-i_actor_is_target_ok   : sbf   = in file("inputs/actor_is_target_ok.in").
-i_control_auth_ok      : sbf   = in file("inputs/control_auth_ok.in").
-i_epoch_phase_ok       : sbf   = in file("inputs/epoch_phase_ok.in").
-i_action_preconds_ok   : sbf   = in file("inputs/action_preconds_ok.in").
+i_link_ok              : sbf   := in file("inputs/link_ok.in").
+i_actor_is_target_ok   : sbf   := in file("inputs/actor_is_target_ok.in").
+i_control_auth_ok      : sbf   := in file("inputs/control_auth_ok.in").
+i_epoch_phase_ok       : sbf   := in file("inputs/epoch_phase_ok.in").
+i_action_preconds_ok   : sbf   := in file("inputs/action_preconds_ok.in").
 
 # Host-computed action-kind invariant (CBC rail):
 # - exactly one `i_is_*` flag is set for this action
 # - unknown actions => all flags 0 and `i_action_one_hot_ok = 0`
-i_action_one_hot_ok    : sbf   = in file("inputs/action_one_hot_ok.in").
+i_action_one_hot_ok    : sbf   := in file("inputs/action_one_hot_ok.in").
 
 # Action-specific authorization inputs (explicit, not hidden in preconds)
-i_service_tx_auth_ok   : sbf   = in file("inputs/service_tx_auth_ok.in").    # payer signature + anti-replay
-i_credit_agrs_replay_ok: sbf   = in file("inputs/credit_agrs_replay_ok.in"). # credit receipt anti-replay
+i_service_tx_auth_ok   : sbf   := in file("inputs/service_tx_auth_ok.in").    # payer signature + anti-replay
+i_credit_agrs_replay_ok: sbf   := in file("inputs/credit_agrs_replay_ok.in"). # credit receipt anti-replay
 
 # One-hot action flags (decoded by host from ActionV6)
-i_is_admit_operator      : sbf = in file("inputs/is_admit_operator.in").
-i_is_credit_agrs         : sbf = in file("inputs/is_credit_agrs.in").
-i_is_set_opi             : sbf = in file("inputs/is_set_opi.in").
-i_is_set_bounds          : sbf = in file("inputs/is_set_bounds.in").
-i_is_stake_start         : sbf = in file("inputs/is_stake_start.in").
-i_is_stake_end           : sbf = in file("inputs/is_stake_end.in").
-i_is_accrue_bcr_drip     : sbf = in file("inputs/is_accrue_bcr_drip.in").
-i_is_apply_service_tx    : sbf = in file("inputs/is_apply_service_tx.in").
-i_is_auction_reveal      : sbf = in file("inputs/is_auction_reveal.in").
-i_is_finalize_epoch      : sbf = in file("inputs/is_finalize_epoch.in").
-i_is_settle_ops_payroll  : sbf = in file("inputs/is_settle_ops_payroll.in").
-i_is_settle_auction      : sbf = in file("inputs/is_settle_auction.in").
-i_is_advance_epoch       : sbf = in file("inputs/is_advance_epoch.in").
+i_is_admit_operator      : sbf := in file("inputs/is_admit_operator.in").
+i_is_credit_agrs         : sbf := in file("inputs/is_credit_agrs.in").
+i_is_set_opi             : sbf := in file("inputs/is_set_opi.in").
+i_is_set_bounds          : sbf := in file("inputs/is_set_bounds.in").
+i_is_stake_start         : sbf := in file("inputs/is_stake_start.in").
+i_is_stake_end           : sbf := in file("inputs/is_stake_end.in").
+i_is_accrue_bcr_drip     : sbf := in file("inputs/is_accrue_bcr_drip.in").
+i_is_apply_service_tx    : sbf := in file("inputs/is_apply_service_tx.in").
+i_is_auction_reveal      : sbf := in file("inputs/is_auction_reveal.in").
+i_is_finalize_epoch      : sbf := in file("inputs/is_finalize_epoch.in").
+i_is_settle_ops_payroll  : sbf := in file("inputs/is_settle_ops_payroll.in").
+i_is_settle_auction      : sbf := in file("inputs/is_settle_auction.in").
+i_is_advance_epoch       : sbf := in file("inputs/is_advance_epoch.in").
 
 # Output
-o_allow                  : sbf = out file("outputs/allow.out").
+o_allow                  : sbf := out file("outputs/allow.out").
 
-defs
-r (
+always (
     (o_allow[t] =
         # Global rails
         i_link_ok[t]
@@ -99,6 +98,4 @@ r (
             )
         )
     )
-)
-n
-q
+).

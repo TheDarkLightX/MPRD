@@ -982,17 +982,20 @@ fn build_memory_tracker(tracker_config: CoreAntiReplayConfig) -> Result<Arc<dyn 
     Ok(Arc::new(InMemoryNonceTracker::with_config(tracker_config)))
 }
 
-fn nonce_tracker_from_config(config: &crate::MprdConfig) -> Result<Arc<dyn NonceValidator>> {
+fn tracker_config_from_config(config: &crate::MprdConfig) -> Result<CoreAntiReplayConfig> {
     // SECURITY: translate the user-provided anti-replay settings into the core nonce tracker.
     // Any omitted fields use the core defaults; this must remain conservative (fail-closed)
     // relative to replay protection.
-    let tracker_config = CoreAntiReplayConfig::new(
+    CoreAntiReplayConfig::new(
         config.anti_replay.max_token_age_ms,
         config.anti_replay.nonce_retention_ms,
         config.anti_replay.max_future_skew_ms,
         config.anti_replay.max_tracked_nonces,
-    )?;
+    )
+}
 
+fn nonce_tracker_from_config(config: &crate::MprdConfig) -> Result<Arc<dyn NonceValidator>> {
+    let tracker_config = tracker_config_from_config(config)?;
     match config.trust_mode {
         crate::config::TrustMode::LowTrust => build_low_trust_tracker(config, tracker_config),
         crate::config::TrustMode::HighTrust => build_high_trust_tracker(config, tracker_config),
@@ -1060,7 +1063,36 @@ pub fn wrap_executor_with_guards(
     // - Execution guard runs before anti-replay to avoid nonce-store interaction on invalid
     //   committed transcripts (preimage/limits/schema).
     // - Anti-replay performs Checks-Effects-Interactions: validate -> execute -> mark_used.
-    let nonce_validator = nonce_tracker_from_config(config)?;
+    guard_with_tracker(inner, config, nonce_tracker_from_config(config)?)
+}
+
+/// Signed snapshots can be presented with a fresh token and a different
+/// winning action. Permanently spend the policy/snapshot slot before the
+/// first delivery attempt, including when its outcome remains unknown.
+pub fn wrap_signed_offer_executor(
+    inner: Box<dyn ExecutorAdapter + Send + Sync>,
+    config: &crate::MprdConfig,
+) -> Result<Box<dyn ExecutorAdapter + Send + Sync>> {
+    config.validate_production()?;
+    if config.trust_mode != crate::config::TrustMode::HighTrust {
+        return Err(config_error(
+            "signed offers require single-operator storage",
+        ));
+    }
+    let root = require_config_str(
+        config.anti_replay.nonce_store_dir.as_deref(),
+        "missing signed slot store",
+    )?;
+    let slots =
+        crate::anti_replay::SignedSlotTracker::new(root, tracker_config_from_config(config)?)?;
+    guard_with_tracker(inner, config, Arc::new(slots))
+}
+
+fn guard_with_tracker(
+    inner: Box<dyn ExecutorAdapter + Send + Sync>,
+    config: &crate::MprdConfig,
+    nonce_validator: Arc<dyn NonceValidator>,
+) -> Result<Box<dyn ExecutorAdapter + Send + Sync>> {
     let mut executor: Box<dyn ExecutorAdapter + Send + Sync> =
         Box::new(AntiReplayBoxedExecutor::new(inner, nonce_validator));
 

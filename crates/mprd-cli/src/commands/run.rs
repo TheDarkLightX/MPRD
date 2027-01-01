@@ -3,7 +3,8 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use super::load_config;
 use mprd_core::hash::{hash_candidate, hash_state};
@@ -41,15 +42,91 @@ pub fn run(
     execute: bool,
     format: String,
     decision_out: Option<PathBuf>,
+    outbox: Option<PathBuf>,
+    materialize: Option<PathBuf>,
     insecure_demo: bool,
     config_path: Option<PathBuf>,
 ) -> Result<()> {
-    let _config = load_config(config_path)?;
-
+    if !matches!(format.as_str(), "json" | "human") {
+        anyhow::bail!("expected --format json or human");
+    }
     if !insecure_demo {
-        anyhow::bail!(
-            "Refusing to run: `mprd run` currently uses allow-all policy evaluation. Re-run with --insecure-demo to acknowledge demo-only behavior."
-        );
+        use mprd_adapters::dispatch::{dispatch, Delivery, Proposal, Workflow};
+        use mprd_core::tau::{dispatch_policy_hash, TauPolicyEngine};
+        if decision_out.is_some() {
+            anyhow::bail!(
+                "--decision-out is for the legacy demo. Use --format json for local dispatch"
+            );
+        }
+        if policy_hex != "dispatch-v1" && policy_hex != hex::encode(dispatch_policy_hash().0) {
+            anyhow::bail!(
+                "Unknown local policy. Use dispatch-v1 or pin {}",
+                hex::encode(dispatch_policy_hash().0)
+            );
+        }
+        let delivery = if execute {
+            let outbox = outbox
+                .as_deref()
+                .context("--execute requires --outbox DIR")?;
+            match materialize.as_deref() {
+                Some(directory) => Delivery::Materialize { outbox, directory },
+                None => Delivery::Publish(outbox),
+            }
+        } else {
+            Delivery::Preview(outbox.as_deref())
+        };
+        let configured = if let Some(path) = config_path {
+            if !path.is_file() {
+                anyhow::bail!("config file not found");
+            }
+            let config = load_config(Some(path))?;
+            if config.mode != "local" {
+                anyhow::bail!(
+                    "run supports local dispatch only. Use serve for registry-bound execution"
+                );
+            }
+            config.tau_binary
+        } else {
+            None
+        };
+        let binary = std::env::var("TAU_BIN")
+            .ok()
+            .or(configured)
+            .unwrap_or_else(|| "tau".to_owned());
+        let state: Workflow = read_json(&state_path)?;
+        let proposals: Vec<Proposal> = read_json(&candidates_path)?;
+        let result = dispatch(&state, &proposals, &TauPolicyEngine::new(binary), delivery)?;
+        if format == "json" {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            println!(
+                "{} step {} — {} [{}] {} (score {})",
+                result.item.workflow,
+                result.item.step,
+                result.status,
+                result.item.chosen_index,
+                result.item.label,
+                result.item.score
+            );
+            println!("Item hash  {}", result.item_hash);
+            if execute {
+                let (root, ext) = if let Some(dir) = materialize {
+                    (dir, "txt")
+                } else {
+                    (outbox.context("missing outbox")?, "json")
+                };
+                println!(
+                    "Path  {}",
+                    root.join(result.item.workflow)
+                        .join(format!("{}.{}", result.item.step, ext))
+                        .display()
+                );
+            }
+        }
+        return Ok(());
+    }
+    if execute || outbox.is_some() {
+        anyhow::bail!("--insecure-demo cannot execute or write an outbox");
     }
 
     // Parse policy hash
@@ -129,8 +206,7 @@ pub fn run(
         println!();
     }
 
-    // For now, use a simple allow-all policy engine for demonstration
-    // In production, this would use TauPolicyEngine
+    // Legacy export for demonstration only. This path cannot reach an executor.
     let verdicts: Vec<RuleVerdict> = candidates
         .iter()
         .map(|_| RuleVerdict {
@@ -168,13 +244,7 @@ pub fn run(
         );
         println!();
 
-        if execute {
-            println!("⚡ Executing action...");
-            println!();
-            println!("   [Would execute in production mode]");
-        } else {
-            println!("💡 Dry run - use --execute to perform the action");
-        }
+        println!("Insecure demo. No action was executed.");
     }
 
     // Write decision to file if --decision-out is provided
@@ -196,4 +266,19 @@ pub fn run(
     }
 
     Ok(())
+}
+
+// Bounded before parsing. The canonical state and action limits are checked
+// separately by the pipeline after JSON string unescaping.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .with_context(|| format!("open {}", path.display()))?
+        .take(LIMIT + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT {
+        anyhow::bail!("input exceeds 1 MiB");
+    }
+    serde_json::from_slice(&data).with_context(|| format!("invalid JSON in {}", path.display()))
 }

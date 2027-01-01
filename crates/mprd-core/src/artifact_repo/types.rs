@@ -143,7 +143,7 @@ impl KeyHash {
             return None;
         }
         let byte_idx = depth / 2;
-        if depth % 2 == 0 {
+        if depth.is_multiple_of(2) {
             Some(self.0[byte_idx] >> 4)
         } else {
             Some(self.0[byte_idx] & 0x0F)

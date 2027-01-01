@@ -30,9 +30,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Deployment modes for MPRD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DeploymentMode {
     /// Local mode: Signatures only, operator trusted.
+    #[default]
     LocalTrusted,
 
     /// Mode B-Lite: Computational proofs using MPB.
@@ -46,12 +47,6 @@ pub enum DeploymentMode {
     /// Mode C: Private mode with encrypted inputs.
     /// Proves compliance without revealing sensitive data.
     Private,
-}
-
-impl Default for DeploymentMode {
-    fn default() -> Self {
-        Self::LocalTrusted
-    }
 }
 
 /// Configuration for a deployment mode.
