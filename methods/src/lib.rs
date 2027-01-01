@@ -28,8 +28,7 @@
 // Include the generated methods
 include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
-#[cfg(test)]
-mod expected_image_ids;
+pub mod expected_image_ids;
 
 #[cfg(test)]
 mod tests {
@@ -45,18 +44,9 @@ mod tests {
             return;
         }
 
-        let force = std::env::var("RISC0_FORCE_BUILD").as_deref() == Ok("1");
         let guest_zero = MPRD_GUEST_ID.iter().all(|w| *w == 0);
         let mpb_zero = MPRD_MPB_GUEST_ID.iter().all(|w| *w == 0);
         let tau_zero = MPRD_TAU_COMPILED_GUEST_ID.iter().all(|w| *w == 0);
-
-        // Fallback behavior: when the Risc0 toolchain/target isn't installed, build scripts may
-        // generate placeholder (all-zero) IDs. This must not fail default developer builds; only
-        // fail-closed when explicitly requested.
-        if (guest_zero || mpb_zero || tau_zero) && !force {
-            eprintln!("Skipping: Risc0 methods not embedded (placeholder all-zero image IDs). Install the Risc0 toolchain/target or set RISC0_FORCE_BUILD=1 to fail-closed.");
-            return;
-        }
 
         assert!(
             !guest_zero,
@@ -82,10 +72,6 @@ mod tests {
             "Risc0 MPB guest image ID drift detected. Regenerate with `cargo run -p mprd-risc0-methods --bin print_image_ids` and update any signed manifests."
         );
 
-        if EXPECTED_MPRD_TAU_COMPILED_GUEST_ID.iter().all(|w| *w == 0) {
-            eprintln!("Skipping tau_compiled_guest drift gate: expected ID is placeholder (all-zero). Regenerate expected IDs with `cargo run -p mprd-risc0-methods --bin print_image_ids`.");
-            return;
-        }
         assert_eq!(
             MPRD_TAU_COMPILED_GUEST_ID, EXPECTED_MPRD_TAU_COMPILED_GUEST_ID,
             "Risc0 Tau-compiled guest image ID drift detected. Regenerate with `cargo run -p mprd-risc0-methods --bin print_image_ids` and update any signed manifests."

@@ -63,13 +63,11 @@ pub(crate) fn derive_spot_check_indices_v1(
         hasher.update(counter.to_le_bytes());
         let digest: [u8; 32] = hasher.finalize().into();
 
-        for chunk in digest.chunks_exact(8) {
+        for chunk in digest.as_chunks::<8>().0 {
             if chosen.len() >= want {
                 break;
             }
-            let mut tmp = [0u8; 8];
-            tmp.copy_from_slice(chunk);
-            let r = u64::from_le_bytes(tmp);
+            let r = u64::from_le_bytes(*chunk);
             let idx = (r % (available as u64)) as usize + 1;
             chosen.insert(idx);
         }

@@ -138,53 +138,82 @@ pub fn get(hash_hex: String, format: String, config_path: Option<PathBuf>) -> Re
     Ok(())
 }
 
-pub fn validate(file: PathBuf) -> Result<()> {
-    // Read policy file
-    let policy_bytes = fs::read(&file)
-        .with_context(|| format!("Failed to read policy file: {}", file.display()))?;
-
-    // Basic validation
-    if policy_bytes.is_empty() {
-        anyhow::bail!("Policy file is empty");
+/// Ask the native frontend to generate an artifact in a disposable directory.
+/// Generation checks parsing and lowering. It never compiles or runs the output.
+pub fn validate(file: PathBuf, config_path: Option<PathBuf>) -> Result<()> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+    use wait_timeout::ChildExt;
+    const MAX_SPEC: u64 = 1 << 20;
+    let mut spec = String::new();
+    fs::File::open(&file)
+        .with_context(|| format!("Failed to open {}", file.display()))?
+        .take(MAX_SPEC + 1)
+        .read_to_string(&mut spec)
+        .context("Expected a UTF-8 Tau specification")?;
+    if spec.trim().is_empty() || spec.len() as u64 > MAX_SPEC {
+        anyhow::bail!("Expected a nonempty Tau specification of at most 1 MiB");
     }
-
-    // Try to parse as UTF-8
-    let policy_text =
-        String::from_utf8(policy_bytes.clone()).context("Policy is not valid UTF-8")?;
-
-    // Check for common Tau patterns (basic heuristic)
-    let has_tau_keywords = policy_text.contains("forall")
-        || policy_text.contains("exists")
-        || policy_text.contains("=>")
-        || policy_text.contains("&&")
-        || policy_text.contains("||");
-
-    println!("📄 Policy Validation");
-    println!();
-    println!("   File: {}", file.display());
-    println!("   Size: {} bytes", policy_bytes.len());
-    println!("   UTF-8: ✅");
-    println!(
-        "   Tau-like syntax: {}",
-        if has_tau_keywords {
-            "✅"
-        } else {
-            "⚠️ (no keywords found)"
-        }
+    let config = load_config(config_path)?;
+    let mut binary = PathBuf::from(
+        config
+            .tau_binary
+            .or_else(|| std::env::var("TAU_BIN").ok())
+            .unwrap_or_else(|| "tau".into()),
     );
-    println!();
-
-    if !has_tau_keywords {
-        println!(
-            "⚠️  Warning: No Tau keywords detected. This may not be a valid Tau specification."
-        );
-        println!("   Expected keywords: forall, exists, =>, &&, ||");
-    } else {
-        println!("✅ Basic validation passed.");
-        println!();
-        println!("Note: Full validation requires the Tau binary. Run with --check-tau to verify.");
+    if binary.components().count() > 1 {
+        binary = binary.canonicalize().context("Cannot resolve Tau binary")?;
     }
-
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(root.join("policy.tau"), spec)?;
+    let diagnostic = root.join("diagnostic");
+    let mut child = Command::new(binary)
+        .args([
+            "-q",
+            "-b",
+            "false",
+            "-S",
+            "error",
+            "policy.tau",
+            "gen",
+            "-o",
+            "artifact",
+        ])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&diagnostic)?)
+        .spawn()
+        .context("Failed to start Tau 0.8.6. Configure TAU_BIN or install Tau")?;
+    let status = match child.wait_timeout(Duration::from_secs(30)) {
+        Ok(Some(status)) => status,
+        result => {
+            let _ = child.kill();
+            let _ = child.wait();
+            result.context("Tau wait failed")?;
+            anyhow::bail!("Tau generation exceeded 30 seconds");
+        }
+    };
+    let mut msg = Vec::new();
+    fs::File::open(diagnostic)?
+        .take(4096)
+        .read_to_end(&mut msg)?;
+    if !status.success()
+        || !msg.is_empty()
+        || !root.join("artifact/.tau-artifact").is_file()
+        || !root.join("artifact/main.cpp").is_file()
+    {
+        anyhow::bail!(
+            "Tau generation failed ({status}) {}",
+            String::from_utf8_lossy(&msg).trim()
+        );
+    }
+    println!(
+        "Tau generated an artifact for {}. Behavioral checks are separate.",
+        file.display()
+    );
     Ok(())
 }
 

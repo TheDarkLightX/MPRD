@@ -2,11 +2,11 @@
 #
 # MPRD root image (mprd-cli).
 # - Default: fast dev build with placeholder Risc0 methods (RISC0_SKIP_BUILD=1).
-# - Optional: production build embeds real Risc0 methods (RISC0_BUILD=1).
+# - Optional: proof build embeds real Risc0 methods (RISC0_BUILD=1).
 #
 # NOTE: Embedding Risc0 methods requires additional toolchain install steps; see `methods/README.md`.
 
-ARG RUST_VERSION=1.87.0
+ARG RUST_VERSION=1.100.1
 
 FROM rust:${RUST_VERSION}-slim-bookworm AS builder
 
@@ -29,28 +29,28 @@ WORKDIR /src
 COPY . .
 
 # Optional: install Risc0 toolchain + enable fail-closed method embedding.
-RUN if [ "${RISC0_BUILD}" = "1" ]; then \
-      cargo install cargo-risczero --locked && \
-      cargo risczero install && \
-      rustup target add riscv32im-risc0-zkvm-elf --toolchain risc0 ; \
-    fi
-
-# Build mprd CLI.
-RUN if [ "${RISC0_BUILD}" = "1" ]; then \
-      RISC0_FORCE_BUILD=1 cargo build -p mprd-cli --release ; \
+RUN mkdir -p /opt/runtime && \
+    if [ "${RISC0_BUILD}" = "1" ]; then \
+      tools/install-risc0.sh /opt/risc0 && \
+      export RISC0_HOME=/opt/risc0 RISC0_FORCE_BUILD=1 RISC0_BUILD_LOCKED=1 && \
+      cargo test --locked -p mprd-risc0-methods --lib && \
+      cargo build --locked -p mprd-cli --release && \
+      cp /opt/risc0/bin/r0vm /opt/runtime/ ; \
     else \
-      RISC0_SKIP_BUILD=1 cargo build -p mprd-cli --release ; \
+      RISC0_SKIP_BUILD=1 cargo build --locked -p mprd-cli --release ; \
     fi
 
 FROM debian:bookworm-slim AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin mprd \
  && mkdir -p /data \
  && chown -R mprd:mprd /data
 
+COPY --from=builder /opt/runtime/ /usr/local/bin/
+ENV RISC0_SERVER_PATH=/usr/local/bin/r0vm RISC0_PROVER=ipc
 COPY --from=builder /src/target/release/mprd /usr/local/bin/mprd
 
 USER mprd

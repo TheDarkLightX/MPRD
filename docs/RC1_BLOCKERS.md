@@ -1,5 +1,9 @@
 # RC1 Blockers
 
+## RISC Zero 3.2.0 qualification
+
+[The image gate](../methods/README.md) now covers all three guests. It checks the pinned images and verifies regenerated receipts. The signed MPB server requires both audit checkpoints and rechecks registry and state before delivery. [Rust checks](../proofs/kani/README.md) establish explicit local invariants for all generated kernels and cover the MPB step and comparison specialization. The signed service [reserves a snapshot before delivery](SIGNED_OFFERS.md). The Rust harness checks two attempts against modeled storage and the Lean model bounds arbitrary traces. Deployment storage and receiver guarantees remain separate obligations.
+
 This file is the git-tracked RC1 board for MPRD. It separates:
 
 - gates that are now automated and expected to stay green, from

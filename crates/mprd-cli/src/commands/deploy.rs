@@ -339,7 +339,7 @@ mod tests {
                 policy_source_hash: None,
             },
         ];
-        policies.sort_by(|a, b| a.policy_hash.0.cmp(&b.policy_hash.0));
+        policies.sort_by_key(|a| a.policy_hash.0);
 
         let state = RegistryStateV1 {
             policy_epoch: 1,

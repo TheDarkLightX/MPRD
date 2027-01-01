@@ -36,6 +36,11 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   policy-menu-tau-equivalence:
     runs-on: ubuntu-latest
@@ -46,7 +51,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.87.0
+          toolchain: 1.100.1
 
       - name: Replay tracked policy menu Tau receipt
         run: |

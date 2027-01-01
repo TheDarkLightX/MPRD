@@ -3,6 +3,8 @@
 -/
 
 import MPRD_Theorem
+import MPRD_ProofExecution
+import MPRD_LocalDispatch
 import MPRD_Alignment_Combined
 import MPRD_ExecutionLifecycle
 import MPRD_ExecutionGate

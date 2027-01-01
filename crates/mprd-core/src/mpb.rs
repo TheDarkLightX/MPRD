@@ -139,6 +139,11 @@ impl MpbPolicyEngine {
                 continue;
             }
 
+            // The v1 guest reserves "score" ahead of both maps.
+            if name == "score" {
+                registers[reg] = candidate.score.0;
+                continue;
+            }
             if let Some(value) = state.fields.get(name) {
                 registers[reg] = value_to_i64(value);
                 continue;
@@ -147,10 +152,6 @@ impl MpbPolicyEngine {
             if let Some(value) = candidate.params.get(name) {
                 registers[reg] = value_to_i64(value);
                 continue;
-            }
-
-            if name.as_str() == "score" {
-                registers[reg] = candidate.score.0;
             }
         }
 

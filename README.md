@@ -2,80 +2,51 @@
 
 [![DOI](https://zenodo.org/badge/1113028896.svg)](https://zenodo.org/badge/latestdoi/1113028896)
 
-**MPRD is FCIS (Formal Correctness by Construction) applied to AI.**
+An AI model can rank actions. An operator controls what those actions mean, which rules apply and where an allowed result can go. MPRD evaluates the proposals, selects the highest allowed score with first-in-order ties, and verifies the selected action before handing it to an executor.
 
-MPRD is a blueprint for turning raw intelligence into lawful power without ever needing to understand or trust the intelligence itself. It operates on a simple, invariant-preserving principle:
+## Try a release review
 
-*   **Models Propose**: An untrusted, imperative optimizer generates arbitrary candidate actions.
-*   **Rules Decide**: A trusted, pure, deterministic decision procedure accepts or rejects proposals based solely on formal policy and verifiable evidence.
+Run these commands from the repository root with Bash and rustup. The installer checks an official Tau 0.8.6 archive, builds the local command and tests a preview. No administrator privileges or remote service are required.
 
-## Harnessing Intelligence
-
-Steam is raw power. Uncontained, it dissipates uselessly into the air. But channel it through a piston, and it moves locomotives across continents. Wind is the same: formless and fleeting until caught by a sail, where it becomes the force that carried civilizations across oceans.
-
-**Intelligence is no different.**
-
-An AI model generates immense creative potential: ideas, strategies, solutions. But without structure, that potential is either wasted or dangerous. MPRD is the engine that harnesses this force. Every action that executes has passed through a governor that enforces what is allowed. Not by hope, not by training, not by alignment theater. By *architecture*.
-
-The model cannot execute. The executor cannot act without a valid token. The token cannot be minted unless the rules allow it. This is the piston. This is the sail. This is how raw intelligence becomes useful work.
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    The MPRD Engine                          │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│    ╭──────────╮      ╭──────────╮      ╭──────────╮        │
-│    │  Steam   │ ───▶ │  Piston  │ ───▶ │  Motion  │        │
-│    │  (AI)    │      │  (Rules) │      │ (Action) │        │
-│    ╰──────────╯      ╰──────────╯      ╰──────────╯        │
-│                                                             │
-│    Proposes          Governs           Executes             │
-│    (unbounded)       (bounded)         (only if allowed)    │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
+```bash
+bash tools/install-local.sh
+"$HOME/.local/bin/mprd-local" run \
+  --state examples/dispatch/state.json \
+  --candidates examples/dispatch/proposals.json
 ```
 
-## The Safety Invariant
+The model gives publishing 100 points. The operator has approved review and preview, each worth 80. Review wins because it comes first. The [walkthrough](docs/SDK_QUICKSTART.md) shows how to enqueue that decision, change the approval in a linked second snapshot and write the approved release notes exactly once per local file path.
 
+## Execution boundaries
+
+| Path | Who supplies the facts | Observable effect |
+|---|---|---|
+| Local preview | Trusted operator JSON and model scores | Prints a proposed receipt |
+| Local execute | Same inputs and a named workflow step | Publishes an immutable JSON queue item |
+| Local materialize | Same inputs plus an exact committed item | Writes a UTF-8 file after fresh evaluation |
+| Signed server | Verified registry, snapshot and model-proposed offer labels | Verifies a guest receipt before a configured file or HTTP executor |
+
+The local path uses real Tau and an independent integer calculation. It trusts the machine and operator. The server needs separate guest images and signed trust anchors. See [signed offers and migration](docs/SIGNED_OFFERS.md) before using it. The demo allows all candidates and cannot execute through the local run command.
+
+A model must have no write access to policy inputs, executable binaries, delivery paths or credentials. A remote receiver must enforce its idempotency contract. Loss of a response after a send requires reconciliation. [Production readiness](docs/PRODUCTION_READINESS.md) lists the remaining deployment conditions.
+
+## Signed execution
+
+For the signed server use [RISC Zero 3.2.0 and the three qualified image IDs](methods/README.md). The Linux x86-64 release check generates and verifies real receipts and exercises the signed file executor under temporary keys.
+
+```bash
+tools/install-risc0.sh
+tools/qualify-risc0.sh
 ```
-∀ executed_action: Allowed(policy, state, action) = true
-```
 
-This isn't a goal. It's a guarantee. The architecture enforces it:
+Regenerate older receipts before switching verifiers. Keep operator-signed manifests and effect history under independent control. See [release obligations](docs/RC1_BLOCKERS.md).
 
-1. **Proposer cannot execute**: zero direct capability, like steam without a cylinder
-2. **Executor is the ONLY path to action**: single, guarded channel
-3. **No token, no execution**: the piston won't move without pressure
-4. **Tokens only mint for allowed actions**: the governor controls the valve
-5. **ZK attestation**: third parties can verify without trusting the operator
+## Proofs and tests
 
-## Proof artifacts
-
-- Lean 4 proof bundle (fast to build): `proofs/lean/` (run `cd proofs/lean && lake build`)
-- Policy Algebra (ROBDD certification rail): semantic hashes/diffs + Tau-gate equivalence checks (see `docs/POLICY_CERTIFICATION.md`).
-- Neuro-symbolic disaster-loop preprint: `docs/whitepapers/NEURO_SYMBOLIC_DISASTER_LOOP.pdf`
-  (source and case-study bundle live beside the PDF).
-
-### The Proof-Carrying “Codec”
-
-MPRD treats model output as untrusted and high-entropy: the model can propose anything, but cannot execute. A deterministic governance layer canonicalizes state/candidates, commits to them (hashes/IDs/epochs/nonces/limits), and produces a small, versioned proof-carrying transcript (token + receipt/journal) that can cross hostile networks. Verifiers then fail-closed check that transcript against allowlisted code (image IDs from a trusted registry/manifest) and that it matches the token commitments. The executor performs side effects only for the single committed action and only once (anti-replay), turning untrusted proposals into verifiable, permissioned execution.
-
-## Architecture
-
-| Layer | Role | Capability |
-|-------|------|------------|
-| **Proposer (Model)** | The Steam | Generates ideas, cannot act |
-| **Governor (Tau)** | The Piston | Decides what's allowed, issues tokens |
-| **Executor** | The Motion | Acts only with valid tokens |
-
-## Deployment Modes
-
-| Mode | Trust | Use Case |
-|------|-------|----------|
-| **A (Local)** | Operator | Internal testing only |
-| **B-Full (Risc0)** | Trustless | **Production default**, ZK proofs |
-| **B-Lite (MPB)** | Computational | Experimental, internal only |
-| **C (Private)** | Trustless + Private | Privacy-required scenarios |
+- Lean covers the decision model, including vote thresholds, grouping under future limits and immutable publication. Mathlib checks minimum summary sizes for the declared observations.
+- [Verus](proofs/verus/check_dispatch.py) checks the eligibility and winner functions. The [execution contracts](proofs/verus/check_execution.py) cover timestamp arithmetic, workflow order, the local publication guard and MPB selection predicates.
+- [Kani](proofs/kani/README.md) checks all generated state machines, the VM instruction step and the two-load comparison optimization. System calls and external services remain integration obligations.
+- [Policy certification](docs/POLICY_CERTIFICATION.md) describes the decision diagram checks. [Testing](docs/TESTING.md) includes the native Tau replay and end-to-end checks.
 
 ## Project Structure
 
@@ -122,12 +93,12 @@ let accepted = GovernanceProfile::would_accept(&input);
 ```
 
 ### Canonical Tau Specs
-Production-ready governance specifications in `policies/governance/canonical/`:
+Executable governance examples in `policies/governance/canonical/`:
 
 | Spec | Purpose |
 |------|---------|
 | `mprd_governance_gate.tau` | Main governance gate (sbf-only) |
-| `mprd_committee_quorum.tau` | M-of-N committee voting |
+| `mprd_committee_quorum.tau` | Three-voter quorum and unanimity |
 | `mprd_timelock.tau` | Two-phase commit with delay |
 | `mprd_escalation.tau` | Risk-tiered authorization |
 | `mprd_conviction.tau` | Time-weighted voting |
@@ -135,21 +106,16 @@ Production-ready governance specifications in `policies/governance/canonical/`:
 ## Building
 
 ```bash
-# Build all crates
-cargo build
-
-# Run tests
-cargo test
-
-# Run with ZK proofs (requires Risc0)
-cargo build --release
+# Host checks with the guest build disabled
+RISC0_SKIP_BUILD=1 cargo test --locked --workspace --all-targets
+# Real guest and signed-manifest checks are described in docs/SIGNED_OFFERS.md
 ```
 
 ## Documentation
 
 | Topic | Description |
 |-------|-------------|
-| [**SDK Quickstart**](docs/SDK_QUICKSTART.md) | Get started in 5 minutes |
+| [**SDK Quickstart**](docs/SDK_QUICKSTART.md) | Run a two-step local workflow |
 | [**Policy Algebra**](docs/POLICY_ALGEBRA.md) | How to write Tau governance specs |
 | [**Production Readiness**](docs/PRODUCTION_READINESS.md) | Pre-deployment checklist |
 | [**Security Hardening**](docs/SECURITY_HARDENING_CHECKLIST.md) | Security best practices |
@@ -162,14 +128,14 @@ cargo build --release
 ## Testing
 
 ```bash
-# Run all tests
-cargo test
+# Run host tests
+RISC0_SKIP_BUILD=1 cargo test --locked
 
 # Run governance tests
-cargo test -p mprd-zk -- governance
+RISC0_SKIP_BUILD=1 cargo test -p mprd-zk -- governance
 
 # Run Tau interpreter tests
-cargo test -p mprd-zk --test tau_interpreter_output_tests
+TAU_BIN=$("$HOME/.local/bin/mprd-local" --tau-bin) RISC0_SKIP_BUILD=1 cargo test -p mprd-zk --test tau_interpreter_output_tests
 ```
 
 ## Operator Console Retention

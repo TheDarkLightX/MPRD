@@ -67,7 +67,7 @@ fn verify_selector_contract(input: &GuestInputV3, chosen_action_hash: [u8; 32]) 
 
 fn main() {
     // Read private input from host
-    let input: GuestInputV3 = env::read();
+    let input: GuestInputV3 = mprd_risc0_shared::read_witness();
 
     // Commitments derived from canonical preimage bytes.
     // NOTE: Must match `mprd-core` canonical hashing (domain-separated).
@@ -78,7 +78,8 @@ fn main() {
 
     // Selector contract verification (interim).
     // TODO(B): replace host-provided `chosen_verdict_allowed` with in-guest policy evaluation + selection.
-    let allowed = input.chosen_verdict_allowed && verify_selector_contract(&input, chosen_action_hash);
+    let allowed =
+        input.chosen_verdict_allowed && verify_selector_contract(&input, chosen_action_hash);
 
     let mut journal = GuestJournalV3 {
         journal_version: JOURNAL_VERSION,
@@ -103,5 +104,7 @@ fn main() {
     };
 
     journal.decision_commitment = compute_decision_commitment_v3(&journal);
-    env::commit(&journal);
+    // One write, byte-for-byte the same RISC Zero journal ABI.
+    let words = mprd_risc0_shared::journal_words_v3(&journal);
+    env::commit_slice(&words);
 }

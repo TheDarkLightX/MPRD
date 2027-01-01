@@ -258,16 +258,13 @@ mod tests {
 
     const SAMPLE_POLICY: &str = r#"
 # Simple risk threshold policy
-i_risk: bv[16] = in file("inputs/risk.in").
-i_max_risk: bv[16] = in file("inputs/max_risk.in").
-o_allowed: sbf = out file("outputs/allowed.out").
+i_risk: bv[16] := in file("inputs/risk.in").
+i_max_risk: bv[16] := in file("inputs/max_risk.in").
+o_allowed: sbf := out file("outputs/allowed.out").
 
-defs
-r (
-    (o_allowed[t] = (i_risk[t] <= i_max_risk[t]))
-)
-n
-q
+always (
+    ((i_risk[t] <= i_max_risk[t]) ? (o_allowed[t] = 1) : (o_allowed[t] = 0))
+).
 "#;
 
     #[test]

@@ -27,7 +27,7 @@ pub fn emit_tau_gate_v1(
 
     let mut out = String::new();
     out.push_str("# ==========================================================================\n");
-    out.push_str("# GENERATED: Policy Algebra → Tau gate (v1)\n");
+    out.push_str("# GENERATED: Policy Algebra to Tau gate (v1)\n");
     out.push_str("# ==========================================================================\n");
     out.push_str("# This file is generated from a canonical policy algebra expression.\n");
     out.push_str("# Policy hash is stable under canonicalization.\n");
@@ -43,7 +43,7 @@ pub fn emit_tau_gate_v1(
     // Inputs
     for a in &atoms {
         out.push_str(&format!(
-            "i_{name} : sbf = in file(\"inputs/{name}.in\").\n",
+            "i_{name} : sbf := in file(\"inputs/{name}.in\").\n",
             name = a.as_str()
         ));
     }
@@ -51,7 +51,7 @@ pub fn emit_tau_gate_v1(
 
     // Output
     out.push_str(&format!(
-        "o_{output} : sbf = out file(\"outputs/{output}.out\").\n\n",
+        "o_{output} : sbf := out file(\"outputs/{output}.out\").\n\n",
         output = output.as_str()
     ));
 
@@ -67,15 +67,12 @@ pub fn emit_tau_gate_v1(
         format!("({veto}) & ({main})")
     };
 
-    out.push_str("defs\n");
-    out.push_str("r (\n");
+    out.push_str("always (\n");
     out.push_str(&format!(
         "    (o_{output}[t] = {full})\n",
         output = output.as_str()
     ));
-    out.push_str(")\n");
-    out.push_str("n\n");
-    out.push_str("q\n");
+    out.push_str(").\n");
 
     Ok(out)
 }
@@ -123,7 +120,7 @@ pub fn emit_tau_gate_v2(
 
     let mut out = String::new();
     out.push_str("# ==========================================================================\n");
-    out.push_str("# GENERATED: Policy Algebra → Tau gate (v2, presence bits)\n");
+    out.push_str("# GENERATED: Policy Algebra to Tau gate (v2, presence bits)\n");
     out.push_str("# ==========================================================================\n");
     out.push_str("# This file is generated from a canonical policy algebra expression.\n");
     out.push_str("# Policy hash is stable under canonicalization.\n");
@@ -141,11 +138,11 @@ pub fn emit_tau_gate_v2(
         let p = bit_present_name(a, limits)?;
         let v = bit_value_name(a, limits)?;
         out.push_str(&format!(
-            "i_{name} : sbf = in file(\"inputs/{name}.in\").\n",
+            "i_{name} : sbf := in file(\"inputs/{name}.in\").\n",
             name = p.as_str()
         ));
         out.push_str(&format!(
-            "i_{name} : sbf = in file(\"inputs/{name}.in\").\n",
+            "i_{name} : sbf := in file(\"inputs/{name}.in\").\n",
             name = v.as_str()
         ));
     }
@@ -153,7 +150,7 @@ pub fn emit_tau_gate_v2(
 
     // Output
     out.push_str(&format!(
-        "o_{output} : sbf = out file(\"outputs/{output}.out\").\n\n",
+        "o_{output} : sbf := out file(\"outputs/{output}.out\").\n\n",
         output = output.as_str()
     ));
 
@@ -169,15 +166,12 @@ pub fn emit_tau_gate_v2(
         format!("({veto}) & ({main})")
     };
 
-    out.push_str("defs\n");
-    out.push_str("r (\n");
+    out.push_str("always (\n");
     out.push_str(&format!(
         "    (o_{output}[t] = {full})\n",
         output = output.as_str()
     ));
-    out.push_str(")\n");
-    out.push_str("n\n");
-    out.push_str("q\n");
+    out.push_str(").\n");
 
     Ok(out)
 }
@@ -317,11 +311,16 @@ fn emit_expr_v2(
         }
         .to_string()),
         PolicyExpr::Not(child) => {
-            // NOTE: `DenyIf` under `Not` is rejected by `validate_no_deny_if_under_not`.
-            Ok(format!(
+            let mut terms = Vec::new();
+            for atom in child.atoms() {
+                let name = bit_present_name(&atom, limits)?;
+                terms.push(format!("i_{}[t]", name.as_str()));
+            }
+            terms.push(format!(
                 "({})'",
                 emit_expr_v2(child, DenyIfValue::False, limits)?
-            ))
+            ));
+            Ok(format!("({})", terms.join(" & ")))
         }
         PolicyExpr::All(children) => {
             if children.is_empty() {

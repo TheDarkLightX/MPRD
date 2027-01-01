@@ -253,7 +253,7 @@ pub fn merkle_root_v1(mut leaf_hashes: Vec<Hash32Bytes>) -> Hash32Bytes {
         }
 
         let mut next = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             let mut buf = Vec::with_capacity(64);
             buf.extend_from_slice(&pair[0]);
             buf.extend_from_slice(&pair[1]);
@@ -515,7 +515,7 @@ pub fn capped_proportional_allocate_v1(
     }
 
     if remaining_budget == 0 || remaining_items.is_empty() || remaining_weight == 0 {
-        outputs.sort_by(|a, b| a.user_pubkey.cmp(&b.user_pubkey));
+        outputs.sort_by_key(|a| a.user_pubkey);
         return Ok(outputs);
     }
 
@@ -568,7 +568,7 @@ pub fn capped_proportional_allocate_v1(
         }
     }
 
-    outputs.sort_by(|a, b| a.user_pubkey.cmp(&b.user_pubkey));
+    outputs.sort_by_key(|a| a.user_pubkey);
     Ok(outputs)
 }
 

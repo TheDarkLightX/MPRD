@@ -1,0 +1,6 @@
+[
+  {"name":"approved and within risk and cost caps","wff":"(a:sbf = 1) && (r:sbf = 1) && (c:sbf = 1)","expect_sat":true},
+  {"name":"approval withheld","wff":"a:sbf = 0","expect_sat":false},
+  {"name":"risk cap exceeded","wff":"r:sbf = 0","expect_sat":false},
+  {"name":"cost cap exceeded","wff":"c:sbf = 0","expect_sat":false}
+]

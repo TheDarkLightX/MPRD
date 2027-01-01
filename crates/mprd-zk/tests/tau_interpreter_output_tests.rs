@@ -1,29 +1,17 @@
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::{Duration, Instant};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TauOutputEvent {
-    stream_idx: u32,
-    step: u32,
-    value: String,
-}
-
+use std::process::{Command, Stdio};
 fn run_tau_bv16_risk_policy_cases(
     tau_bin: &Path,
     export_label: &str,
     cases: &[(u16, u16, u16, u16, bool)],
 ) -> std::io::Result<Vec<bool>> {
-    let work_dir = unique_tau_work_dir(export_label);
-    let _ = std::fs::create_dir_all(&work_dir);
+    let scratch = tempfile::Builder::new()
+        .prefix(export_label)
+        .tempdir()
+        .expect("Tau temporary directory");
+    let work_dir = scratch.path();
 
     let i_risk = work_dir.join("risk.in");
     let i_max_risk = work_dir.join("max_risk.in");
@@ -59,24 +47,18 @@ fn run_tau_bv16_risk_policy_cases(
     let out_path = work_dir.join("allowed.out");
     let _ = std::fs::remove_file(&out_path);
 
-    // NOTE: BV comparisons (<=, >=, <, >) are NOT supported directly in Tau execution mode.
-    // They must be wrapped in ternary conditionals: (cond ? then : else).
-    // See internal/demos/README.md and the primes example for reference.
+    // Exercise nested conditionals on unsigned bitvectors.
     let program = format!(
-        "set charvar off\n\
-i_risk:bv[16] = in file(\"{}\").\n\
-i_max_risk:bv[16] = in file(\"{}\").\n\
-i_cost:bv[16] = in file(\"{}\").\n\
-i_max_cost:bv[16] = in file(\"{}\").\n\
-i_approval:sbf = in file(\"{}\").\n\
-o_allowed:sbf = out file(\"{}\").\n\
+        "i_risk:bv[16] := in file(\"{}\").\n\
+i_max_risk:bv[16] := in file(\"{}\").\n\
+i_cost:bv[16] := in file(\"{}\").\n\
+i_max_cost:bv[16] := in file(\"{}\").\n\
+i_approval:sbf := in file(\"{}\").\n\
+o_allowed:sbf := out file(\"{}\").\n\
 \n\
-defs\n\
-r (\n\
+always (\n\
     ((i_risk[t] <= i_max_risk[t]) ? ((i_cost[t] <= i_max_cost[t]) ? (o_allowed[t] = i_approval[t]) : (o_allowed[t] = 0)) : (o_allowed[t] = 0))\n\
-)\n\
-n\n\
-q\n",
+).\n",
         i_risk.to_string_lossy(),
         i_max_risk.to_string_lossy(),
         i_cost.to_string_lossy(),
@@ -105,7 +87,6 @@ q\n",
         allowed.push(b);
     }
 
-    let _ = std::fs::remove_dir_all(&work_dir);
     Ok(allowed)
 }
 
@@ -150,11 +131,7 @@ fn ansi_wrap(mode: TruthTableTerminalMode, code: &str, s: &str) -> String {
 
 fn print_progress_line(label: &str, done: u32, total: u32) {
     let mut stderr = std::io::stderr();
-    let pct = if total == 0 {
-        100u32
-    } else {
-        (done.saturating_mul(100)) / total
-    };
+    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(100);
     let _ = write!(
         &mut stderr,
         "\r[tau-truth-table] {label}: {done}/{total} ({pct}%)"
@@ -243,8 +220,11 @@ where
     // Batch the entire truth table into a single Tau run by mapping input combinations to
     // time steps. This avoids spawning Tau + hitting the filesystem once per state, which
     // can make these tests take minutes on developer machines.
-    let work_dir = unique_tau_work_dir(export_label);
-    let _ = std::fs::create_dir_all(&work_dir);
+    let scratch = tempfile::Builder::new()
+        .prefix(export_label)
+        .tempdir()
+        .expect("Tau temporary directory");
+    let work_dir = scratch.path();
 
     let mut input_paths = Vec::<PathBuf>::new();
     for i in 0..num_inputs {
@@ -264,18 +244,16 @@ where
     let out_path = work_dir.join("o0.out");
     let _ = std::fs::remove_file(&out_path);
 
-    let mut program = String::from("set charvar off\n");
+    let mut program = String::new();
     for i in 0..num_inputs {
         let p = input_paths[i as usize].to_string_lossy();
-        program.push_str(&format!("i{i}:sbf = in file(\"{p}\").\n"));
+        program.push_str(&format!("i{i}:sbf := in file(\"{p}\").\n"));
     }
     program.push_str(&format!(
-        "o0:sbf = out file(\"{}\").\n",
+        "o0:sbf := out file(\"{}\").\n",
         out_path.to_string_lossy()
     ));
-    program.push_str("defs\n");
-    program.push_str(&format!("r (\n    {tau_relation}\n)\n"));
-    program.push_str("n\nq\n");
+    program.push_str(&format!("always (\n    {tau_relation}\n).\n"));
 
     run_tau_file_io_once(tau_bin, &program).unwrap_or_else(|e| {
         panic!("[tau-truth-table] {export_label}: batch file-io run failed: {e}");
@@ -370,8 +348,6 @@ where
         );
     }
 
-    let _ = std::fs::remove_dir_all(&work_dir);
-
     if let Some(dir) = export_dir {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{export_label}.csv"));
@@ -403,28 +379,6 @@ fn mprd_risk_threshold_policy_truth_table_matches_expected() {
     .expect("risk threshold sbf truth table should run");
 }
 
-fn parse_inline_assignments(line: &str) -> Vec<(String, String)> {
-    let mut out = Vec::<(String, String)>::new();
-
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let mut i = 0usize;
-    while i + 2 < tokens.len() {
-        let var = tokens[i];
-        let op = tokens[i + 1];
-        let val = tokens[i + 2];
-
-        if op == ":=" && var.contains('[') && var.ends_with(']') {
-            out.push((var.to_string(), val.to_string()));
-            i += 2;
-            continue;
-        }
-
-        i += 1;
-    }
-
-    out
-}
-
 fn tau_testnet_genesis_spec_path() -> Option<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -439,73 +393,11 @@ fn tau_testnet_genesis_spec_path() -> Option<PathBuf> {
     None
 }
 
-struct TauChild {
-    child: Child,
-    stdin: ChildStdin,
-    stdout_rx: Receiver<u8>,
-    stderr_rx: Receiver<u8>,
-}
-
-fn spawn_tau_with_spec(tau_bin: &Path, spec_path: &Path) -> std::io::Result<TauChild> {
-    let mut child = Command::new(tau_bin)
-        .arg(spec_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("tau stdin unavailable"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("tau stdout unavailable"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("tau stderr unavailable"))?;
-
-    let (stdout_tx, stdout_rx) = mpsc::channel::<u8>();
-    let (stderr_tx, stderr_rx) = mpsc::channel::<u8>();
-
-    thread::spawn(move || {
-        let mut reader = stdout;
-        let mut buf = [0u8; 1];
-        while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
-            if n == 0 {
-                break;
-            }
-            let _ = stdout_tx.send(buf[0]);
-        }
-    });
-
-    thread::spawn(move || {
-        let mut reader = stderr;
-        let mut buf = [0u8; 1];
-        while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
-            if n == 0 {
-                break;
-            }
-            let _ = stderr_tx.send(buf[0]);
-        }
-    });
-
-    Ok(TauChild {
-        child,
-        stdin,
-        stdout_rx,
-        stderr_rx,
-    })
-}
-
 fn tau_binary_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("TAU_BIN") {
         let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
+        assert!(pb.is_file(), "TAU_BIN must point to a Tau binary: {pb:?}");
+        return Some(pb);
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -520,311 +412,6 @@ fn tau_binary_path() -> Option<PathBuf> {
     }
 
     None
-}
-
-fn spawn_tau_repl(tau_bin: &Path) -> std::io::Result<TauChild> {
-    let mut child = Command::new(tau_bin)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("tau stdin unavailable"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("tau stdout unavailable"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("tau stderr unavailable"))?;
-
-    let (stdout_tx, stdout_rx) = mpsc::channel::<u8>();
-    let (stderr_tx, stderr_rx) = mpsc::channel::<u8>();
-
-    thread::spawn(move || {
-        let mut reader = stdout;
-        let mut buf = [0u8; 1];
-        while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
-            if n == 0 {
-                break;
-            }
-            let _ = stdout_tx.send(buf[0]);
-        }
-    });
-
-    thread::spawn(move || {
-        let mut reader = stderr;
-        let mut buf = [0u8; 1];
-        while let Ok(n) = std::io::Read::read(&mut reader, &mut buf) {
-            if n == 0 {
-                break;
-            }
-            let _ = stderr_tx.send(buf[0]);
-        }
-    });
-
-    Ok(TauChild {
-        child,
-        stdin,
-        stdout_rx,
-        stderr_rx,
-    })
-}
-
-fn parse_prompt_line(prefix: char, line: &str) -> Option<u32> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with(prefix) {
-        return None;
-    }
-
-    let rest = trimmed.strip_prefix(prefix)?;
-    let digits_end = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits_end == 0 {
-        return None;
-    }
-
-    let (digits, after_digits) = rest.split_at(digits_end);
-    if !after_digits.contains('[') {
-        return None;
-    }
-
-    if !trimmed.ends_with(":=") {
-        return None;
-    }
-
-    digits.parse::<u32>().ok()
-}
-
-fn parse_any_stream_prompt(line: &str) -> Option<(String, u32)> {
-    // Matches prompts printed by Tau like:
-    // - i0[0] :=
-    // - o0[0] :=
-    // - o999[0] :=
-    // - u[0] :=
-    let trimmed = line.trim();
-    if !trimmed.ends_with(":=") {
-        return None;
-    }
-
-    let open = trimmed.find('[')?;
-    let close = trimmed[open..].find(']')? + open;
-
-    let name = trimmed[..open].trim();
-    if name.is_empty() {
-        return None;
-    }
-
-    let idx_str = trimmed[(open + 1)..close].trim();
-    let idx = idx_str.parse::<u32>().ok()?;
-    Some((name.to_string(), idx))
-}
-
-fn parse_output_assignment_line(line: &str) -> Option<(u32, String)> {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('o') {
-        return None;
-    }
-
-    let rest = trimmed.strip_prefix('o')?;
-    let digits_end = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits_end == 0 {
-        return None;
-    }
-
-    let (digits, after_digits) = rest.split_at(digits_end);
-
-    // Only treat concrete runtime output assignments like "o0[0] = ...".
-    // Avoid matching:
-    // - stream declarations such as "o0:sbf = out console."
-    // - symbolic/temporal equations printed during normalization such as "o0[t] = ..."
-    let after = after_digits.trim_start();
-    if !after.starts_with('[') {
-        return None;
-    }
-
-    let close = after.find(']')?;
-    let bracketed = &after[1..close];
-    if bracketed.is_empty() {
-        return None;
-    }
-    if !bracketed.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-
-    let eq_pos = after.find('=')?;
-    let value = after[(eq_pos + 1)..].trim().to_string();
-    let idx = digits.parse::<u32>().ok()?;
-    Some((idx, value))
-}
-
-fn read_tau_transcript_bytes(
-    rx: &Receiver<u8>,
-    deadline: Instant,
-    current_line: &mut String,
-) -> std::io::Result<Option<String>> {
-    if Instant::now() >= deadline {
-        return Ok(None);
-    }
-
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let timeout = remaining.min(Duration::from_millis(100));
-
-    let b = match rx.recv_timeout(timeout) {
-        Ok(b) => b,
-        Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Some(String::new())),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "tau stdout channel disconnected",
-            ))
-        }
-    };
-
-    let ch = b as char;
-    if ch == '\n' {
-        let line = std::mem::take(current_line);
-        return Ok(Some(line));
-    }
-
-    current_line.push(ch);
-
-    if current_line.trim_end().ends_with(":=") {
-        let line = std::mem::take(current_line);
-        return Ok(Some(line));
-    }
-
-    Ok(Some(String::new()))
-}
-
-fn drain_stderr(stderr_rx: &Receiver<u8>) -> String {
-    let mut out = Vec::<u8>::new();
-    while let Ok(b) = stderr_rx.try_recv() {
-        out.push(b);
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
-    stdin.write_all(line.as_bytes())?;
-    stdin.write_all(b"\n")?;
-    stdin.flush()?;
-    Ok(())
-}
-
-fn run_tau_one_step_and_capture_outputs(
-    tau_bin: &Path,
-    repl_prelude: &[&str],
-    inputs_by_stream: &BTreeMap<u32, String>,
-    target_output_stream: u32,
-    timeout: Duration,
-) -> std::io::Result<Vec<TauOutputEvent>> {
-    let mut tau = spawn_tau_repl(tau_bin)?;
-
-    for line in repl_prelude {
-        write_line(&mut tau.stdin, line)?;
-    }
-
-    let deadline = Instant::now() + timeout;
-
-    let mut current_step: u32 = 0;
-    let mut current_line = String::new();
-    let mut expect_output_value_for: Option<u32> = None;
-    let mut events = Vec::<TauOutputEvent>::new();
-
-    // For interactive console-input specs, Tau may pause after requesting all inputs for a
-    // step until it receives an extra newline to continue. We track which input streams
-    // we've satisfied for step 0 and send a single empty line once all are provided.
-    let expected_inputs: BTreeSet<u32> = inputs_by_stream.keys().copied().collect();
-    let mut satisfied_inputs_step0 = BTreeSet::<u32>::new();
-    let mut sent_step0_continue = false;
-
-    loop {
-        if Instant::now() >= deadline {
-            let stderr = drain_stderr(&tau.stderr_rx);
-            let _ = tau.child.kill();
-            let _ = tau.child.wait();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("tau timed out. stderr: {stderr}"),
-            ));
-        }
-
-        let maybe_line = read_tau_transcript_bytes(&tau.stdout_rx, deadline, &mut current_line)?;
-        let Some(line) = maybe_line else {
-            continue;
-        };
-
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(step_str) = line.trim().strip_prefix("Execution step:") {
-            if let Ok(step) = step_str.trim().parse::<u32>() {
-                current_step = step;
-            }
-            continue;
-        }
-
-        if let Some(out_idx) = expect_output_value_for {
-            let value = line.trim();
-            if !value.is_empty() {
-                events.push(TauOutputEvent {
-                    stream_idx: out_idx,
-                    step: current_step,
-                    value: value.to_string(),
-                });
-                expect_output_value_for = None;
-            }
-        }
-
-        if let Some(idx) = parse_prompt_line('o', &line) {
-            expect_output_value_for = Some(idx);
-            continue;
-        }
-
-        if let Some((idx, value)) = parse_output_assignment_line(&line) {
-            events.push(TauOutputEvent {
-                stream_idx: idx,
-                step: current_step,
-                value,
-            });
-        }
-
-        if let Some(idx) = parse_prompt_line('i', &line) {
-            let Some(v) = inputs_by_stream.get(&idx) else {
-                continue;
-            };
-            write_line(&mut tau.stdin, v)?;
-
-            if current_step == 0 {
-                satisfied_inputs_step0.insert(idx);
-                if !sent_step0_continue
-                    && !expected_inputs.is_empty()
-                    && satisfied_inputs_step0 == expected_inputs
-                {
-                    // Send an empty line to allow Tau to proceed to compute outputs.
-                    write_line(&mut tau.stdin, "")?;
-                    sent_step0_continue = true;
-                }
-            }
-        }
-
-        let got_target = events
-            .iter()
-            .any(|e| e.stream_idx == target_output_stream && e.step == 0);
-        if got_target {
-            let _ = write_line(&mut tau.stdin, "q");
-            let _ = tau.child.kill();
-            let _ = tau.child.wait();
-            break;
-        }
-    }
-
-    Ok(events)
 }
 
 fn parse_sbf_value_to_bool(raw: &str) -> Option<bool> {
@@ -847,98 +434,28 @@ fn bv16_to_file_literal(v: u16) -> String {
     v.to_string()
 }
 
-fn write_two_line_input_file(path: &Path, init: &str, t0: &str) -> std::io::Result<()> {
-    std::fs::write(path, format!("{init}\n{t0}\n"))
-}
-
-fn read_last_nonempty_line(path: &Path) -> std::io::Result<Option<String>> {
-    let contents = std::fs::read_to_string(path)?;
-    let mut last: Option<String> = None;
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        last = Some(trimmed.to_string());
-    }
-    Ok(last)
-}
-
 fn run_tau_file_io_once(tau_bin: &Path, program: &str) -> std::io::Result<()> {
-    let mut child = Command::new(tau_bin)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("tau stdin unavailable"))?;
-        stdin.write_all(program.as_bytes())?;
-        stdin.flush()?;
-    }
-
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "tau file-io run failed. stderr: {stderr}"
-        )));
-    }
-
-    if stdout.contains("(Error)") || stderr.contains("(Error)") {
-        return Err(std::io::Error::other(format!(
-            "tau file-io reported error. stdout: {stdout} stderr: {stderr}"
-        )));
-    }
-
-    Ok(())
+    let dir = tempfile::tempdir()?;
+    run_tau_file_io_once_in_dir(tau_bin, dir.path(), program)
 }
 
 fn run_tau_file_io_once_in_dir(tau_bin: &Path, dir: &Path, program: &str) -> std::io::Result<()> {
-    let mut child = Command::new(tau_bin)
+    // Tau 0.8.6 reads a whole specification, without REPL commands or a synthetic next step.
+    std::fs::write(dir.join("policy.tau"), program)?;
+    let output = Command::new(tau_bin.canonicalize()?)
         .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("tau stdin unavailable"))?;
-        stdin.write_all(program.as_bytes())?;
-        stdin.flush()?;
-    }
-
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    if !output.status.success() {
+        .args(["-q", "-b", "false", "-S", "error", "policy.tau"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
         return Err(std::io::Error::other(format!(
-            "tau file-io run failed. stderr: {stderr}"
+            "tau file-io failed ({}): {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         )));
     }
-
-    if stdout.contains("(Error)") || stderr.contains("(Error)") {
-        return Err(std::io::Error::other(format!(
-            "tau file-io reported error. stdout: {stdout} stderr: {stderr}"
-        )));
-    }
-
     Ok(())
-}
-
-fn unique_tau_work_dir(label: &str) -> PathBuf {
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("mprd_tau_truth_table_work_{label}_{id}"))
 }
 
 fn truth_table_export_dir() -> Option<PathBuf> {
@@ -950,240 +467,57 @@ fn truth_table_export_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn check_sbf_truth_table<F>(
-    tau_bin: &Path,
-    repl_prelude: &[&str],
-    export_label: &str,
-    num_inputs: u8,
-    target_output_stream: u32,
-    timeout: Duration,
-    expected_fn: F,
-) where
-    F: Fn(&[bool]) -> bool,
-{
-    assert!(num_inputs > 0, "num_inputs must be > 0");
-    assert!(
-        num_inputs <= 8,
-        "num_inputs too large for exhaustive truth table"
-    );
-
-    let mut inputs_vec = vec![false; num_inputs as usize];
-    let max_state: u32 = 1u32 << num_inputs;
-
-    let export_dir = truth_table_export_dir();
-    let mut export_rows: Vec<String> = Vec::new();
-    if export_dir.is_some() {
-        let mut header = String::from("bits");
-        for i in 0..num_inputs {
-            header.push_str(&format!(",i{i}"));
+// IDNI/tau-testnet genesis.tau at blob 572a77849f58fc1c26a973da46188f685f98d130
+// emits o0 and u. The old third output o999 is absent. Feed exactly one
+// frame and EOF so a stalled prompt cannot be mistaken for a response.
+#[test]
+fn tau_testnet_genesis_interface_both_inputs() {
+    let Some(tau) = tau_binary_path() else {
+        eprintln!("Skipping genesis interface without Tau");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let spec = match tau_testnet_genesis_spec_path() {
+        Some(path) => {
+            eprintln!("Checking external testnet genesis");
+            path
         }
-        header.push_str(",expected,actual\n");
-        export_rows.push(header);
-    }
-
-    for bits in 0..max_state {
-        for i in 0..num_inputs {
-            let mask = 1u32 << i;
-            inputs_vec[i as usize] = bits & mask != 0;
-        }
-
-        let expected = expected_fn(&inputs_vec);
-
-        let mut inputs_by_stream = BTreeMap::<u32, String>::new();
-        for (idx, &b) in inputs_vec.iter().enumerate() {
-            // Tau REPL sbf prompts accept boolean literals like "T."/"F.".
-            // Using numeric forms like "1."/"0." here tends to keep values symbolic,
-            // causing Tau to output formulas rather than concrete T/F.
-            inputs_by_stream.insert(
-                idx as u32,
-                if b {
-                    "T.".to_string()
-                } else {
-                    "F.".to_string()
-                },
-            );
-        }
-
-        let events = run_tau_one_step_and_capture_outputs(
-            tau_bin,
-            repl_prelude,
-            &inputs_by_stream,
-            target_output_stream,
-            timeout,
-        )
-        .unwrap_or_else(|e| {
-            panic!(
-                "tau run failed for input state {:0width$b}: {e}",
-                bits,
-                width = num_inputs as usize
+        None => {
+            eprintln!("Checking the built-in genesis interface fixture");
+            let path = dir.path().join("interface.tau");
+            std::fs::write(
+                &path,
+                "(i0[t] = 0) ? (o0[t] = 1 && u[t] = 0) : (o0[t] = 0 && u[t] = i0[t])",
             )
-        });
-
-        let ev = events
-            .iter()
-            .find(|e| e.stream_idx == target_output_stream && e.step == 0)
-            .unwrap_or_else(|| {
-                panic!(
-                    "no output for state {:0width$b}",
-                    bits,
-                    width = num_inputs as usize
-                )
-            });
-
-        let Some(actual) = parse_sbf_value_to_bool(&ev.value) else {
-            panic!(
-                "unexpected sbf output '{}' for state {:0width$b}",
-                ev.value.trim(),
-                bits,
-                width = num_inputs as usize
-            );
-        };
-
-        if export_dir.is_some() {
-            let mut row = format!("{:0width$b}", bits, width = num_inputs as usize);
-            for b in &inputs_vec {
-                row.push_str(if *b { ",1" } else { ",0" });
-            }
-            row.push_str(if expected { ",1" } else { ",0" });
-            row.push_str(if actual { ",1" } else { ",0" });
-            row.push('\n');
-            export_rows.push(row);
+            .unwrap();
+            path
         }
-
-        assert_eq!(
-            actual,
-            expected,
-            "truth table mismatch for state {:0width$b}",
-            bits,
-            width = num_inputs as usize
+    };
+    for (input, out, update) in [("F", "T", "F"), ("T", "F", "T")] {
+        let mut child = Command::new(tau.canonicalize().unwrap())
+            .current_dir(dir.path())
+            .args(["-q", "-b", "false", "-S", "error"])
+            .arg(&spec)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{input}.").unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{result:?}"
+        );
+        let transcript = String::from_utf8(result.stdout).unwrap();
+        let expected = format!("i0[0] := o0[0] := {out} u[0] := {update} i0[1] :=");
+        assert!(
+            transcript
+                .split_whitespace()
+                .eq(expected.split_whitespace()),
+            "{transcript}"
         );
     }
-
-    if let Some(dir) = export_dir {
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{export_label}.csv"));
-        if let Ok(mut f) = std::fs::File::create(&path) {
-            for row in export_rows {
-                let _ = f.write_all(row.as_bytes());
-            }
-        }
-    }
-}
-
-#[test]
-fn tau_testnet_genesis_step0_outputs_are_deterministic() {
-    let Some(tau_bin) = tau_binary_path() else {
-        eprintln!("Skipping: TAU_BIN not set and external/tau-lang/build-Release/tau not found");
-        return;
-    };
-    let Some(genesis_spec) = tau_testnet_genesis_spec_path() else {
-        eprintln!("Skipping: external/tau-testnet/genesis.tau not found");
-        return;
-    };
-
-    let mut tau = spawn_tau_with_spec(&tau_bin, &genesis_spec)
-        .expect("spawning tau with genesis spec should succeed");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut current_line = String::new();
-
-    let mut current_step: Option<u32> = None;
-    let mut sent_i0_0 = false;
-    let mut expect_value_for: Option<(String, u32)> = None;
-    let mut outputs_step0 = std::collections::BTreeMap::<String, String>::new();
-    let mut recent_stdout_lines: Vec<String> = Vec::new();
-
-    loop {
-        if Instant::now() >= deadline {
-            let stderr = drain_stderr(&tau.stderr_rx);
-            let _ = tau.child.kill();
-            let _ = tau.child.wait();
-            panic!(
-                "tau timed out while waiting for step0 output. recent stdout: {:?}. stderr: {}",
-                recent_stdout_lines, stderr
-            );
-        }
-
-        let maybe_line = read_tau_transcript_bytes(&tau.stdout_rx, deadline, &mut current_line)
-            .expect("reading tau stdout should succeed");
-        let Some(line) = maybe_line else {
-            continue;
-        };
-
-        if line.is_empty() {
-            continue;
-        }
-
-        let trimmed = line.trim().to_string();
-        if !trimmed.is_empty() {
-            recent_stdout_lines.push(trimmed.clone());
-            if recent_stdout_lines.len() > 20 {
-                recent_stdout_lines.remove(0);
-            }
-        }
-
-        if trimmed.starts_with("Execution step:") {
-            current_step = trimmed
-                .strip_prefix("Execution step:")
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            if current_step == Some(1) {
-                break;
-            }
-            continue;
-        }
-
-        if current_step != Some(0) {
-            continue;
-        }
-
-        if let Some((stream_name, stream_idx)) = expect_value_for.take() {
-            if !trimmed.is_empty() {
-                outputs_step0.insert(format!("{stream_name}[{stream_idx}]"), trimmed);
-            }
-            if outputs_step0.contains_key("o0[0]")
-                && outputs_step0.contains_key("o999[0]")
-                && outputs_step0.contains_key("u[0]")
-            {
-                break;
-            }
-            continue;
-        }
-
-        if let Some((name, idx)) = parse_any_stream_prompt(&trimmed) {
-            // Tau prompt formatting has changed across versions (e.g. `i0[0] :=` vs `i0[0]:tau :=`).
-            // Parse the prompt structurally instead of matching on an exact string.
-            if !sent_i0_0 && name == "i0" && idx == 0 {
-                write_line(&mut tau.stdin, "F.").expect("writing i0[0] input should succeed");
-                sent_i0_0 = true;
-                continue;
-            }
-
-            // We only care about output-bearing streams during step 0.
-            if name == "o0" || name == "o999" || name == "u" {
-                expect_value_for = Some((name, idx));
-                continue;
-            }
-        }
-
-        if trimmed.starts_with("i0[1]") {
-            break;
-        }
-
-        if outputs_step0.contains_key("o0[0]")
-            && outputs_step0.contains_key("o999[0]")
-            && outputs_step0.contains_key("u[0]")
-        {
-            break;
-        }
-    }
-
-    let _ = write_line(&mut tau.stdin, "q");
-    let _ = tau.child.kill();
-    let _ = tau.child.wait();
-
-    assert_eq!(outputs_step0.get("o0[0]").map(|s| s.as_str()), Some("T"));
-    assert_eq!(outputs_step0.get("o999[0]").map(|s| s.as_str()), Some("F"));
-    assert_eq!(outputs_step0.get("u[0]").map(|s| s.as_str()), Some("F"));
 }
 
 fn tokenomics_v6_action_gate_repl_path() -> Option<PathBuf> {
@@ -1310,8 +644,8 @@ fn tokenomics_v6_action_gate_examples_match_expected() {
         },
     ];
 
-    let work_dir = unique_tau_work_dir("tokenomics_v6_action_gate_examples");
-    let _ = std::fs::create_dir_all(&work_dir);
+    let scratch = tempfile::tempdir().expect("Tau temporary directory");
+    let work_dir = scratch.path();
     let inputs_dir = work_dir.join("inputs");
     let outputs_dir = work_dir.join("outputs");
     let _ = std::fs::create_dir_all(&inputs_dir);
@@ -1329,7 +663,7 @@ fn tokenomics_v6_action_gate_examples_match_expected() {
             .expect("writing tokenomics gate input file should work");
     }
 
-    run_tau_file_io_once_in_dir(&tau_bin, &work_dir, &program).unwrap_or_else(|e| {
+    run_tau_file_io_once_in_dir(&tau_bin, work_dir, &program).unwrap_or_else(|e| {
         panic!("tau run failed for tokenomics v6 action gate: {e}");
     });
 
@@ -1616,13 +950,112 @@ fn mprd_risk_threshold_policy_bv16_grid_matches_expected() {
             panic!("tau bv16 policy batch run failed: {e}");
         });
 
-    for ((risk, max_risk, cost, max_cost, has_approval), actual) in
-        cases.into_iter().zip(actuals.into_iter())
-    {
+    for ((risk, max_risk, cost, max_cost, has_approval), actual) in cases.into_iter().zip(actuals) {
         let expected = (risk <= max_risk) && (cost <= max_cost) && has_approval;
         assert_eq!(
             actual, expected,
             "bv16 risk policy mismatch for risk={risk} max_risk={max_risk} cost={cost} max_cost={max_cost} approval={has_approval}"
         );
+    }
+}
+
+#[test]
+fn generated_presence_gates_match_actual_tau_on_partial_inputs() {
+    use mprd_core::policy_algebra::{
+        emit_tau_gate_v2, evaluate, policy_menu_entries_v1, PolicyExpr, PolicyLimits,
+    };
+    let Some(tau) = tau_binary_path() else {
+        eprintln!("Skipping live gate replay, set TAU_BIN");
+        return;
+    };
+    let limits = PolicyLimits::DEFAULT;
+    let a = PolicyExpr::atom("a", limits).unwrap();
+    let b = PolicyExpr::atom("b", limits).unwrap();
+    let mut programs = vec![
+        ("negated", PolicyExpr::not(a.clone())),
+        (
+            "short_circuit",
+            PolicyExpr::not(PolicyExpr::All(vec![a.clone(), PolicyExpr::False])),
+        ),
+        (
+            "partial_or",
+            PolicyExpr::not(PolicyExpr::not(PolicyExpr::Any(vec![a.clone(), b]))),
+        ),
+        (
+            "excluded_middle",
+            PolicyExpr::Any(vec![a.clone(), PolicyExpr::not(a)]),
+        ),
+    ];
+    for entry in policy_menu_entries_v1() {
+        programs.push((entry.suggested_output_name, entry.build(limits).unwrap()));
+    }
+    for (name, expr) in programs {
+        let spec = emit_tau_gate_v2(&expr, name, limits).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("inputs")).unwrap();
+        std::fs::create_dir(root.join("outputs")).unwrap();
+        let atoms: Vec<_> = expr
+            .atoms()
+            .into_iter()
+            .map(|a| a.as_str().to_owned())
+            .collect();
+        // All missing, all false, all true and one changed signal per frame.
+        let mut rows = Vec::new();
+        for default in [None, Some(false), Some(true)] {
+            let base: BTreeMap<_, _> = atoms
+                .iter()
+                .filter_map(|a| default.map(|v| (a.clone(), v)))
+                .collect();
+            rows.push(base.clone());
+            for a in &atoms {
+                for value in [None, Some(false), Some(true)] {
+                    if value == default {
+                        continue;
+                    }
+                    let mut row = base.clone();
+                    if let Some(v) = value {
+                        row.insert(a.clone(), v);
+                    } else {
+                        row.remove(a);
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+        for a in &atoms {
+            for prefix in ["p", "v"] {
+                let col: String = rows
+                    .iter()
+                    .map(|ctx| {
+                        let value = if prefix == "p" {
+                            ctx.contains_key(a)
+                        } else {
+                            ctx.get(a) == Some(&true)
+                        };
+                        if value {
+                            "1\n"
+                        } else {
+                            "0\n"
+                        }
+                    })
+                    .collect();
+                std::fs::write(root.join(format!("inputs/{prefix}_{a}.in")), col).unwrap();
+            }
+        }
+        run_tau_file_io_once_in_dir(&tau, root, &spec).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let actual = std::fs::read_to_string(root.join(format!("outputs/{name}.out"))).unwrap();
+        let expected: String = rows
+            .iter()
+            .map(|ctx| {
+                if evaluate(&expr, ctx, limits).unwrap().allowed() {
+                    "1\n"
+                } else {
+                    "0\n"
+                }
+            })
+            .collect();
+        assert_eq!(actual, expected, "generated gate {name}");
+        eprintln!("checked {name} on {} frames", rows.len());
     }
 }

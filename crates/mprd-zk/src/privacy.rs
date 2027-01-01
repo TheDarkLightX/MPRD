@@ -78,9 +78,10 @@ pub struct Commitment {
 }
 
 /// Supported commitment schemes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CommitmentScheme {
     /// SHA-256 based commitment (simple, fast).
+    #[default]
     Sha256,
 
     /// Pedersen commitment (additively homomorphic).
@@ -88,12 +89,6 @@ pub enum CommitmentScheme {
 
     /// Poseidon hash (ZK-friendly).
     Poseidon,
-}
-
-impl Default for CommitmentScheme {
-    fn default() -> Self {
-        Self::Sha256
-    }
 }
 
 /// Opening for a commitment (proves the committed value).

@@ -1,10 +1,20 @@
 # Production Readiness Status
 
+## RISC Zero 3.2.0 qualification
+
+[The image gate](../methods/README.md) now covers all three guests. It checks the pinned images and verifies regenerated receipts. The signed MPB server requires both audit checkpoints and rechecks registry and state before delivery. [Rust checks](../proofs/kani/README.md) establish explicit local invariants for all generated kernels and cover the MPB step and comparison specialization. The signed service [reserves a snapshot before delivery](SIGNED_OFFERS.md). The Rust harness checks two attempts against modeled storage and the Lean model bounds arbitrary traces. Deployment storage and receiver guarantees remain separate obligations.
+
 `internal/specs/production_readiness_checklist.md` is the master checklist, but `/internal` is gitignored; this file tracks current repo status in a git-tracked location.
 
 For the narrower question "what still blocks an honest RC1 claim right now?", see
 [RC1_BLOCKERS.md](RC1_BLOCKERS.md). This file tracks implementation
 status; the RC1 board separates automated green gates from still-open Tier-0 release blockers.
+
+## Scope of local dispatch and signed offers
+
+[Local dispatch](SDK_QUICKSTART.md) works with an operator-owned directory. A local receipt does not carry a durable signature or VM proof. The [signed server path](SIGNED_OFFERS.md) uses its own verified registry and guest. Qualify the exact build, dependency set, image IDs, policy mappings and receiver before promoting it. Test fixture signers have no deployment authority.
+
+File publication uses a synced staging file and no-replace creation. Only matching records count as replays. An idempotent HTTP send makes one application-level attempt, even when generic HTTP retries are configured. Pending markers preserve identity across an uncertain result. Quiesce active writers before manual reconciliation. A remote receiver can apply an operation and lose its response, so local markers alone cannot establish exactly-once remote delivery.
 
 ## Implemented (MUSTs)
 

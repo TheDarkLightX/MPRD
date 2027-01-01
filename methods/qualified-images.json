@@ -1,0 +1,24 @@
+{
+  "zkvm": "3.2.0",
+  "compiler": "r0.1.97.0",
+  "images": [
+    {
+      "guest": "mprd-guest",
+      "image_id": "146ad6f6b25c8f9a2660db103bf3e77189c58774217a688b1487ed131dcb662c",
+      "bytes": 134640,
+      "sha256": "5a09fc86d244ad09042e4b0cb352d5530ddc99ec12b29b8ef7b5577d71cd4a07"
+    },
+    {
+      "guest": "mprd-mpb-guest",
+      "image_id": "0546bd558683fb6944adae9cea3d43bb0e950f8679ece7f01206cd874a4f1827",
+      "bytes": 104628,
+      "sha256": "2c096545347a8cfe8f842976533f0a4789b63eeb56f38f6845b39f9307caa747"
+    },
+    {
+      "guest": "mprd-tau-compiled-guest",
+      "image_id": "54c9dc63ee283fcd26f322a91153ffc3b03d067c866f4189c1bb87db28447372",
+      "bytes": 161052,
+      "sha256": "00a1b7d927c899d97ba93704d6376df5bf25b47692d91bd8240c9cc1cb0d408d"
+    }
+  ]
+}

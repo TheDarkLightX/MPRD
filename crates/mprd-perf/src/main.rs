@@ -249,11 +249,9 @@ fn bench_mpb_execute(iters: usize, seed: u64, num_ops: usize) -> (f64, i64) {
         // Derive deterministic "registers" from existing fixture hashes to avoid extra RNG deps.
         for (r, chunk) in registers
             .iter_mut()
-            .zip(f.token.policy_hash.0.chunks_exact(4))
+            .zip(f.token.policy_hash.0.as_chunks::<4>().0)
         {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(chunk);
-            *r = i32::from_le_bytes(b) as i64;
+            *r = i32::from_le_bytes(*chunk) as i64;
         }
 
         let mut vm = MpbVm::with_fuel(&registers, (num_ops as u32).saturating_add(100));
@@ -462,7 +460,7 @@ mod simplex_bench {
                     prefix_states.push(s.clone());
                 }
             }
-            if progress_every > 0 && expanded % progress_every == 0 {
+            if progress_every > 0 && expanded.is_multiple_of(progress_every) {
                 eprintln!(
                     "[simplex/trace] expanded={} queue={} reached_states={} por={}",
                     expanded,
@@ -560,7 +558,7 @@ mod simplex_bench {
                 continue;
             }
             expanded += 1;
-            if progress_every > 0 && expanded % progress_every == 0 {
+            if progress_every > 0 && expanded.is_multiple_of(progress_every) {
                 eprintln!(
                     "[simplex/state] expanded={} queue={} reached_states={} symmetry={}",
                     expanded,

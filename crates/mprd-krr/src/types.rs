@@ -79,7 +79,7 @@ impl RuleFingerprint {
 
 impl fmt::Debug for RuleFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Rule({}...)", &hex::encode(&self.0[..4]))
+        write!(f, "Rule({}...)", hex::encode(&self.0[..4]))
     }
 }
 
@@ -111,7 +111,7 @@ impl JustificationHash {
 
 impl fmt::Debug for JustificationHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Just({}...)", &hex::encode(&self.0[..4]))
+        write!(f, "Just({}...)", hex::encode(&self.0[..4]))
     }
 }
 

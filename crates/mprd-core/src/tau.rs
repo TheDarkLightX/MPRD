@@ -1,171 +1,122 @@
+//! Local dispatch policy. Tau sees only operator facts, never proposal text.
+//! The fixed contract has no temporal operators across frames. Equal input rows
+//! can share one evaluation, but their action identities and scores stay separate.
+
 use crate::{
-    CandidateAction, MprdError, PolicyEngine, PolicyHash, Result, RuleVerdict, StateSnapshot,
-    Value, MAX_CANDIDATES,
+    registry::TauSpec, CandidateAction, MprdError, PolicyEngine, PolicyHash, Result, RuleVerdict,
+    StateSnapshot, Value, MAX_CANDIDATES,
 };
-use std::io::{Read, Write};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use wait_timeout::ChildExt;
 
-const TAU_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-const TAU_POLL_INTERVAL_MS: u64 = 10;
+pub const DISPATCH_SPEC: &str = include_str!("../../../policies/execution/mprd_dispatch.tau");
 
-/// Maximum allowed WFF length to prevent DoS via excessively large formulas.
-const MAX_WFF_LENGTH: usize = 4096;
-
-/// Validate that a WFF string is safe to pass to Tau.
-///
-/// # Security
-///
-/// This prevents command injection by ensuring the WFF only contains
-/// characters expected in Tau formulas. Specifically:
-/// - Alphanumeric characters
-/// - Bitvector literals (#b followed by 0/1)
-/// - Operators: <, >, =, !, &, |, +, -, *, /
-/// - Parentheses and brackets: (, ), [, ]
-/// - Whitespace
-///
-/// Rejects: newlines, semicolons, quotes, backticks, shell metacharacters
-fn validate_wff(wff: &str) -> Result<()> {
-    if wff.is_empty() {
-        return Err(MprdError::PolicyEvaluationFailed(
-            "WFF cannot be empty".into(),
-        ));
-    }
-
-    if wff.len() > MAX_WFF_LENGTH {
-        return Err(MprdError::PolicyEvaluationFailed(format!(
-            "WFF exceeds maximum length of {} bytes",
-            MAX_WFF_LENGTH
-        )));
-    }
-
-    // SECURITY: Whitelist approach - only allow known-safe characters
-    for (i, c) in wff.chars().enumerate() {
-        let allowed = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                ' ' | '\t'      // Whitespace (no newlines!)
-                | '#'           // Bitvector prefix
-                | '(' | ')'     // Grouping
-                | '[' | ']'     // Bitvector notation
-                | '<' | '>' | '=' | '!'  // Comparison/negation
-                | '&' | '|'     // Logical operators
-                | '+' | '-' | '*' | '/'  // Arithmetic
-                | '_' // Identifiers
-            );
-
-        if !allowed {
-            return Err(MprdError::PolicyEvaluationFailed(format!(
-                "WFF contains disallowed character '{}' at position {}",
-                c.escape_default(),
-                i
-            )));
-        }
-    }
-
-    // SECURITY: Explicitly reject dangerous patterns even if individual chars passed
-    let dangerous_patterns = [
-        "\n", "\r", // Newlines (command injection)
-        ";",  // Command separator
-        "quit", "exit", // Tau control commands (case-insensitive check below)
-        "load", "save", // File operations
-        "exec", "system", // Execution commands
-        "`", "$(", // Shell substitution
-        "\\", // Escape sequences
-    ];
-
-    let wff_lower = wff.to_lowercase();
-    for pattern in dangerous_patterns {
-        if wff_lower.contains(pattern) {
-            return Err(MprdError::PolicyEvaluationFailed(format!(
-                "WFF contains potentially dangerous pattern: '{}'",
-                pattern.escape_default()
-            )));
-        }
-    }
-
-    Ok(())
+pub fn dispatch_policy_hash() -> PolicyHash {
+    TauSpec::new(DISPATCH_SPEC).policy_hash
 }
 
-fn read_tau_stream<R: Read>(mut reader: R, stream_name: &'static str) -> Result<String> {
-    let mut output = Vec::new();
-    let mut total = 0usize;
-    let mut buf = [0u8; 4096];
-
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            MprdError::PolicyEvaluationFailed(format!("failed to read tau {stream_name}: {e}"))
-        })?;
-
-        if n == 0 {
-            break;
-        }
-
-        total = total.saturating_add(n);
-
-        if output.len() < TAU_MAX_OUTPUT_BYTES {
-            let remaining = TAU_MAX_OUTPUT_BYTES - output.len();
-            let take = remaining.min(n);
-            output.extend_from_slice(&buf[..take]);
-        }
-    }
-
-    if total > TAU_MAX_OUTPUT_BYTES {
-        return Err(MprdError::PolicyEvaluationFailed(format!(
-            "tau {stream_name} exceeded {TAU_MAX_OUTPUT_BYTES} bytes"
-        )));
-    }
-
-    Ok(String::from_utf8_lossy(&output).into_owned())
-}
-
-fn wait_for_exit(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::ExitStatus> {
-    let start = Instant::now();
-
-    loop {
-        let status = child.try_wait().map_err(|e| {
-            MprdError::PolicyEvaluationFailed(format!("failed to poll tau status: {e}"))
-        })?;
-
-        if let Some(status) = status {
-            return Ok(status);
-        }
-
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(MprdError::PolicyEvaluationFailed(format!(
-                "tau timed out after {:?}",
-                timeout,
-            )));
-        }
-
-        thread::sleep(Duration::from_millis(TAU_POLL_INTERVAL_MS));
-    }
-}
-
-/// Configuration for interacting with Tau.
-///
-/// This is intentionally minimal for now and will be extended with
-/// fields such as policy resolution paths or CLI options when we wire in
-/// real Tau integration.
 #[derive(Clone)]
 pub struct TauConfig {
     pub tau_binary: String,
     pub tau_timeout_ms: u64,
 }
 
-/// Tau-backed policy engine stub.
-///
-/// This implementation exists only to wire the interface. It deliberately
-/// fails on every call to avoid silently running without real Tau
-/// integration.
 pub struct TauPolicyEngine {
     pub config: TauConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Row {
+    risk: u64,
+    cost: u64,
+    approved: bool,
+}
+
+fn uint(state: &StateSnapshot, key: &str) -> Result<u64> {
+    match state.fields.get(key) {
+        Some(Value::UInt(v)) => Ok(*v),
+        _ => Err(MprdError::InvalidInput(format!(
+            "missing or invalid operator fact {key}"
+        ))),
+    }
+}
+
+pub const ENQUEUE: &str = "enqueue_v1";
+
+/// Only this contract admits a local queue item. No path or executable is in the action.
+pub fn queue_item(params: &HashMap<String, Value>) -> Result<(&str, &str)> {
+    match (params.get("label"), params.get("payload")) {
+        (Some(Value::String(label)), Some(Value::String(payload)))
+            if params.len() == 2
+                && !payload.is_empty()
+                && !label.is_empty()
+                && label.len() + "approved_".len() <= crate::validation::MAX_KEY_BYTES_V1
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && payload.len() <= crate::validation::MAX_STRING_BYTES_V1 =>
+        {
+            Ok((label, payload))
+        }
+        _ => Err(MprdError::InvalidInput("invalid queue item".into())),
+    }
+}
+
+fn row(state: &StateSnapshot, candidate: &CandidateAction) -> Result<Row> {
+    crate::validation::validate_candidate_action_v1(candidate)?;
+    let (label, payload) = queue_item(&candidate.params)?;
+    if candidate.action_type != ENQUEUE
+        || state
+            .policy_inputs
+            .get(&format!("payload_{label}"))
+            .map(Vec::as_slice)
+            != Some(payload.as_bytes())
+    {
+        return Err(MprdError::InvalidInput(
+            "action differs from operator catalog".into(),
+        ));
+    }
+    let Some(Value::Bool(approved)) = state.fields.get(&format!("approved_{label}")) else {
+        return Err(MprdError::InvalidInput(format!(
+            "no operator approval record for {label}"
+        )));
+    };
+    Ok(Row {
+        risk: uint(state, &format!("risk_{label}"))?,
+        cost: uint(state, &format!("cost_{label}"))?,
+        approved: *approved,
+    })
+}
+
+fn failed(e: impl std::fmt::Display) -> MprdError {
+    MprdError::PolicyEvaluationFailed(format!("Tau dispatch: {e}"))
+}
+
+// Reject truncated, extra, malformed, reordered or semantically wrong verdicts.
+// The independent integer calculation can veto Tau, never authorize on its own.
+fn check_output(rows: &[Row], risk: u64, cost: u64, bytes: &[u8]) -> Result<Vec<bool>> {
+    if bytes.len() != 2 * rows.len() {
+        return Err(failed("unexpected output size"));
+    }
+    rows.iter()
+        .zip(bytes.as_chunks::<2>().0)
+        .enumerate()
+        .map(|(index, (r, line))| {
+            let allowed = match line {
+                b"1\n" => true,
+                b"0\n" => false,
+                _ => return Err(failed("expected one Boolean per line")),
+            };
+            if allowed != (r.approved && r.risk <= risk && r.cost <= cost) {
+                return Err(failed(format!("integer cross-check failed at row {index}")));
+            }
+            Ok(allowed)
+        })
+        .collect()
 }
 
 impl TauPolicyEngine {
@@ -173,409 +124,185 @@ impl TauPolicyEngine {
         Self {
             config: TauConfig {
                 tau_binary: tau_binary.into(),
-                tau_timeout_ms: 500,
+                tau_timeout_ms: 5000,
             },
         }
     }
 
-    fn to_bitvec_u64(v: u64) -> String {
-        format!("#b{:064b}", v)
-    }
-
-    fn extract_u64(params: &std::collections::HashMap<String, Value>, key: &str) -> Result<u64> {
-        match params.get(key) {
-            Some(Value::UInt(v)) => Ok(*v),
-            Some(Value::Int(v)) if *v >= 0 => Ok(*v as u64),
-            _ => Err(MprdError::InvalidInput(format!(
-                "missing or invalid numeric param '{}'",
-                key
-            ))),
+    fn run(&self, rows: &[Row], risk: u64, cost: u64) -> Result<Vec<bool>> {
+        let dir = tempfile::tempdir().map_err(failed)?;
+        let root = dir.path();
+        fs::create_dir(root.join("inputs")).map_err(failed)?;
+        fs::create_dir(root.join("outputs")).map_err(failed)?;
+        fs::write(root.join("dispatch.tau"), DISPATCH_SPEC).map_err(failed)?;
+        let mut columns: [String; 5] = Default::default();
+        for r in rows {
+            for (col, v) in
+                columns
+                    .iter_mut()
+                    .zip([r.risk, risk, r.cost, cost, u64::from(r.approved)])
+            {
+                col.push_str(&v.to_string());
+                col.push('\n');
+            }
         }
-    }
-
-    fn build_risk_threshold_wff(&self, candidate: &CandidateAction) -> Result<String> {
-        let risk = Self::extract_u64(&candidate.params, "risk")?;
-        let max_risk = Self::extract_u64(&candidate.params, "max_risk")?;
-        let cost = Self::extract_u64(&candidate.params, "cost")?;
-        let max_cost = Self::extract_u64(&candidate.params, "max_cost")?;
-        let has_approval = match candidate.params.get("has_approval") {
-            Some(Value::Bool(b)) => *b,
-            _ => {
-                return Err(MprdError::InvalidInput(
-                    "missing or invalid 'has_approval'".into(),
-                ))
+        for (key, col) in ["risk", "max_risk", "cost", "max_cost", "approved"]
+            .into_iter()
+            .zip(columns)
+        {
+            fs::write(root.join(format!("inputs/{key}.in")), col).map_err(failed)?;
+        }
+        let mut binary = std::path::PathBuf::from(&self.config.tau_binary);
+        if binary.components().count() > 1 {
+            binary = binary
+                .canonicalize()
+                .map_err(|e| failed(format!("could not start Tau 0.8.6: {e}")))?;
+        }
+        let mut child = Command::new(binary)
+            .current_dir(root)
+            .args(["-q", "-b", "false", "-S", "error", "dispatch.tau"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(root.join("diagnostics")).map_err(failed)?)
+            .spawn()
+            .map_err(|e| failed(format!("could not start Tau 0.8.6: {e}")))?;
+        let timeout = Duration::from_millis(self.config.tau_timeout_ms);
+        let status = match child.wait_timeout(timeout) {
+            Ok(Some(status)) => status,
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(other
+                    .err()
+                    .map(failed)
+                    .unwrap_or_else(|| failed(format!("timeout after {timeout:?}"))));
             }
         };
-
-        let risk_bv = Self::to_bitvec_u64(risk);
-        let max_risk_bv = Self::to_bitvec_u64(max_risk);
-        let cost_bv = Self::to_bitvec_u64(cost);
-        let max_cost_bv = Self::to_bitvec_u64(max_cost);
-        let approval_const = if has_approval { "1" } else { "0" };
-
-        Ok(format!(
-            "(({} <= {}) && ({} <= {}) && {})",
-            risk_bv, max_risk_bv, cost_bv, max_cost_bv, approval_const
-        ))
-    }
-
-    fn solve_wff_with_tau(&self, wff: &str) -> Result<bool> {
-        // SECURITY: Validate WFF to prevent command injection
-        validate_wff(wff)?;
-
-        let script = format!("solve {}\nquit\n", wff);
-
-        let mut child = Command::new(&self.config.tau_binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| MprdError::PolicyEvaluationFailed(format!("failed to spawn tau: {e}")))?;
-
-        let stdout_reader = child
-            .stdout
-            .take()
-            .ok_or_else(|| MprdError::PolicyEvaluationFailed("tau stdout unavailable".into()))?;
-        let stderr_reader = child
-            .stderr
-            .take()
-            .ok_or_else(|| MprdError::PolicyEvaluationFailed("tau stderr unavailable".into()))?;
-
-        let stdout_task = thread::spawn(move || read_tau_stream(stdout_reader, "stdout"));
-        let stderr_task = thread::spawn(move || read_tau_stream(stderr_reader, "stderr"));
-
-        {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| MprdError::PolicyEvaluationFailed("tau stdin unavailable".into()))?;
-
-            stdin.write_all(script.as_bytes()).map_err(|e| {
-                MprdError::PolicyEvaluationFailed(format!("failed to write to tau stdin: {e}"))
-            })?;
-            // `stdin` is dropped here, closing the pipe and letting Tau
-            // observe EOF after the script has been sent.
-        }
-        let timeout = Duration::from_millis(self.config.tau_timeout_ms);
-        let status = wait_for_exit(&mut child, timeout);
-
-        let stdout = stdout_task.join().map_err(|_| {
-            MprdError::PolicyEvaluationFailed("tau stdout reader thread panicked".into())
-        })??;
-        let stderr = stderr_task.join().map_err(|_| {
-            MprdError::PolicyEvaluationFailed("tau stderr reader thread panicked".into())
-        })??;
-
-        let status = status?;
-
-        if !status.success() {
-            return Err(MprdError::PolicyEvaluationFailed(format!(
-                "tau exited with error: {stderr}",
+        let mut error = Vec::new();
+        fs::File::open(root.join("diagnostics"))
+            .map_err(failed)?
+            .take(4096)
+            .read_to_end(&mut error)
+            .map_err(failed)?;
+        if !status.success() || !error.is_empty() {
+            return Err(failed(format!(
+                "{status}: {}",
+                String::from_utf8_lossy(&error)
             )));
         }
-
-        if stdout.contains("solution:") {
-            return Ok(true);
-        }
-
-        if stdout.contains("no solution") {
-            return Ok(false);
-        }
-
-        Err(MprdError::PolicyEvaluationFailed(format!(
-            "tau returned unexpected output: {stdout}",
-        )))
+        let mut output = Vec::new();
+        fs::File::open(root.join("outputs/allow.out"))
+            .map_err(failed)?
+            .take((2 * rows.len() + 1) as u64)
+            .read_to_end(&mut output)
+            .map_err(failed)?;
+        check_output(rows, risk, cost, &output)
     }
 }
 
 impl PolicyEngine for TauPolicyEngine {
     fn evaluate(
         &self,
-        _policy_hash: &PolicyHash,
-        _state: &StateSnapshot,
+        policy: &PolicyHash,
+        state: &StateSnapshot,
         candidates: &[CandidateAction],
     ) -> Result<Vec<RuleVerdict>> {
-        if candidates.len() > MAX_CANDIDATES {
-            return Err(MprdError::BoundedValueExceeded(
-                "too many candidates for TauPolicyEngine".into(),
+        if policy != &dispatch_policy_hash() {
+            return Err(MprdError::InvalidInput(
+                "Tau dispatch policy hash mismatch".into(),
             ));
         }
-
-        let mut verdicts = Vec::with_capacity(candidates.len());
-
-        for candidate in candidates {
-            let wff = self.build_risk_threshold_wff(candidate)?;
-            let allowed = self.solve_wff_with_tau(&wff)?;
-
-            let reasons = if allowed {
-                Vec::new()
-            } else {
-                vec!["risk_threshold_not_satisfied".into()]
-            };
-
-            verdicts.push(RuleVerdict {
-                allowed,
-                reasons,
-                limits: std::collections::HashMap::new(),
-            });
+        if candidates.len() > MAX_CANDIDATES {
+            return Err(MprdError::BoundedValueExceeded(
+                "too many candidates for Tau".into(),
+            ));
         }
-
-        Ok(verdicts)
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let risk = uint(state, "max_risk")?;
+        let cost = uint(state, "max_cost")?;
+        let mut rows = Vec::new();
+        let mut slots = HashMap::new();
+        let mut indices = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let r = row(state, candidate)?;
+            // All unapproved rows have the same answer under every pair of caps.
+            // For an approved row both coordinates can be distinguished by a future cap.
+            let key = r.approved.then_some((r.risk, r.cost));
+            let index = *slots.entry(key).or_insert_with(|| {
+                rows.push(r);
+                rows.len() - 1
+            });
+            indices.push(index);
+        }
+        let bits = self.run(&rows, risk, cost)?;
+        Ok(indices
+            .into_iter()
+            .map(|i| RuleVerdict {
+                allowed: bits[i],
+                reasons: if bits[i] {
+                    vec![]
+                } else {
+                    vec!["dispatch_denied".into()]
+                },
+                limits: HashMap::new(),
+            })
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Hash32, Score, Value};
-    use std::collections::HashMap;
-    use std::path::Path;
-
-    fn dummy_hash(byte: u8) -> Hash32 {
-        Hash32([byte; 32])
-    }
+    use crate::{components::SimpleStateProvider, Hash32, Score, StateProvider};
 
     #[test]
-    fn wff_validation_allows_valid_formulas() {
-        // Basic formula
-        assert!(validate_wff("1 = 1").is_ok());
-
-        // Bitvector formula
-        assert!(validate_wff("#b0101 <= #b1000").is_ok());
-
-        // Complex formula with operators
-        assert!(validate_wff("((#b0101 <= #b1000) && (#b0011 <= #b0100) && 1)").is_ok());
-    }
-
-    #[test]
-    fn wff_validation_rejects_newlines() {
-        let result = validate_wff("1 = 1\nquit");
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("newline") || err_msg.contains("disallowed"));
-    }
-
-    #[test]
-    fn wff_validation_rejects_semicolons() {
-        let result = validate_wff("1 = 1; quit");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn wff_validation_rejects_quotes() {
-        let result = validate_wff("\"malicious\"");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn wff_validation_rejects_control_commands() {
-        assert!(validate_wff("quit").is_err());
-        assert!(validate_wff("1 = 1 exit").is_err());
-        assert!(validate_wff("load file").is_err());
-    }
-
-    #[test]
-    fn wff_validation_rejects_empty() {
-        assert!(validate_wff("").is_err());
-    }
-
-    #[test]
-    fn wff_validation_rejects_oversized() {
-        let large_wff = "a".repeat(MAX_WFF_LENGTH + 1);
-        assert!(validate_wff(&large_wff).is_err());
-    }
-
-    #[test]
-    fn evaluate_fails_on_missing_params() {
-        let engine = TauPolicyEngine::new("tau");
-        let state = StateSnapshot {
-            fields: HashMap::new(),
-            policy_inputs: HashMap::new(),
-            state_hash: dummy_hash(1),
-            state_ref: crate::StateRef::unknown(),
+    fn exact_output_or_refusal() {
+        let yes = Row {
+            risk: u64::MAX,
+            cost: 0,
+            approved: true,
         };
-        let candidates = vec![CandidateAction {
-            action_type: "A".into(),
-            params: HashMap::from([("x".into(), Value::Int(1))]),
-            score: Score(0),
-            candidate_hash: dummy_hash(2),
-        }];
-
-        let result = engine.evaluate(&dummy_hash(3), &state, &candidates);
-        assert!(matches!(result, Err(MprdError::InvalidInput(_))));
+        let rows = [
+            yes,
+            Row {
+                approved: false,
+                ..yes
+            },
+        ];
+        assert_eq!(
+            check_output(&rows, u64::MAX, 0, b"1\n0\n").unwrap(),
+            [true, false]
+        );
+        for bad in [
+            "",
+            "1\n",
+            "1\n0\n1\n",
+            "0\n1\n",
+            "1\n1\n",
+            "T\n0\n",
+            "1\n0?",
+        ] {
+            assert!(check_output(&rows, u64::MAX, 0, bad.as_bytes()).is_err());
+        }
+        assert!(check_output(&rows, u64::MAX - 1, 0, b"1\n0\n").is_err());
     }
 
     #[test]
-    fn encodes_risk_threshold_wff_with_bitvectors() {
-        let engine = TauPolicyEngine::new("tau");
-        let candidate = CandidateAction {
-            action_type: "test".into(),
-            params: HashMap::from([
-                ("risk".into(), Value::UInt(5)),
-                ("max_risk".into(), Value::UInt(8)),
-                ("cost".into(), Value::UInt(3)),
-                ("max_cost".into(), Value::UInt(4)),
-                ("has_approval".into(), Value::Bool(true)),
-            ]),
-            score: Score(0),
-            candidate_hash: dummy_hash(2),
+    fn model_cannot_supply_limits_or_approval() {
+        let state = SimpleStateProvider::new(HashMap::new()).snapshot().unwrap();
+        let mut c = CandidateAction {
+            action_type: "task".into(),
+            params: HashMap::new(),
+            score: Score(1),
+            candidate_hash: Hash32([0; 32]),
         };
-
-        let wff = engine
-            .build_risk_threshold_wff(&candidate)
-            .expect("encoding should succeed");
-
-        assert!(wff.contains("#b0000000000000000000000000000000000000000000000000000000000000101"));
-        assert!(wff.contains("#b0000000000000000000000000000000000000000000000000000000000001000"));
-        assert!(wff.contains("#b0000000000000000000000000000000000000000000000000000000000000011"));
-        assert!(wff.contains("#b0000000000000000000000000000000000000000000000000000000000000100"));
-        assert!(wff.ends_with("&& 1)"));
-    }
-
-    #[test]
-    #[ignore]
-    fn solve_wff_with_real_tau_trivial_formulas_when_binary_present() {
-        let tau_path = format!(
-            "{}/../../external/tau-lang/build-Release/tau",
-            env!("CARGO_MANIFEST_DIR"),
-        );
-
-        if !Path::new(&tau_path).exists() {
-            eprintln!(
-                "skipping real Tau integration test; binary not found at {}",
-                tau_path
-            );
-            return;
-        }
-
-        let engine = TauPolicyEngine::new(&tau_path);
-
-        let sat = engine
-            .solve_wff_with_tau("1 = 1")
-            .expect("solve 1 = 1 should not fail");
-        assert!(sat);
-
-        let unsat = engine
-            .solve_wff_with_tau("1 = 0")
-            .expect("solve 1 = 0 should not fail");
-        assert!(!unsat);
-    }
-
-    #[test]
-    #[ignore]
-    fn evaluate_with_real_tau_bitvector_wff_fails_closed_on_unexpected_output() {
-        let tau_path = format!(
-            "{}/../../external/tau-lang/build-Release/tau",
-            env!("CARGO_MANIFEST_DIR"),
-        );
-
-        if !Path::new(&tau_path).exists() {
-            eprintln!(
-                "skipping real Tau integration test; binary not found at {}",
-                tau_path
-            );
-            return;
-        }
-
-        let engine = TauPolicyEngine::new(tau_path);
-        let state = StateSnapshot {
-            fields: HashMap::new(),
-            policy_inputs: HashMap::new(),
-            state_hash: dummy_hash(1),
-            state_ref: crate::StateRef::unknown(),
-        };
-
-        let candidates = vec![CandidateAction {
-            action_type: "test".into(),
-            params: HashMap::from([
-                ("risk".into(), Value::UInt(5)),
-                ("max_risk".into(), Value::UInt(8)),
-                ("cost".into(), Value::UInt(3)),
-                ("max_cost".into(), Value::UInt(4)),
-                ("has_approval".into(), Value::Bool(true)),
-            ]),
-            score: Score(0),
-            candidate_hash: dummy_hash(2),
-        }];
-
-        let result = engine.evaluate(&dummy_hash(3), &state, &candidates);
-
-        assert!(matches!(result, Err(MprdError::PolicyEvaluationFailed(_))));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn pid_allowed(
-        setpoint: i64,
-        measured: i64,
-        e_prev: i64,
-        i_prev: i64,
-        kp: i64,
-        ki: i64,
-        kd: i64,
-        u_min: i64,
-        u_max: i64,
-        tol: i64,
-        u: i64,
-    ) -> bool {
-        let e = setpoint - measured;
-        let i = i_prev + e;
-        let d = e - e_prev;
-        let u_pid = kp * e + ki * i + kd * d;
-        let within_bounds = u >= u_min && u <= u_max;
-        let diff = if u >= u_pid { u - u_pid } else { u_pid - u };
-        let within_tol = diff <= tol;
-        within_bounds && within_tol
-    }
-
-    #[test]
-    #[ignore]
-    fn pid_spec_end_to_end_with_tau_when_binary_present() {
-        let tau_path = format!(
-            "{}/../../external/tau-lang/build-Release/tau",
-            env!("CARGO_MANIFEST_DIR"),
-        );
-
-        if !Path::new(&tau_path).exists() {
-            eprintln!(
-                "skipping PID Tau integration test; binary not found at {}",
-                tau_path
-            );
-            return;
-        }
-
-        let engine = TauPolicyEngine::new(&tau_path);
-
-        let setpoint = 10;
-        let measured = 9;
-        let e_prev = 0;
-        let i_prev = 0;
-        let kp = 1;
-        let ki = 0;
-        let kd = 0;
-        let u_min = -100;
-        let u_max = 100;
-        let tol = 0;
-
-        let u_ok = 1;
-        let allowed_ok = pid_allowed(
-            setpoint, measured, e_prev, i_prev, kp, ki, kd, u_min, u_max, tol, u_ok,
-        );
-        assert!(allowed_ok);
-
-        let sat_ok = engine
-            .solve_wff_with_tau("1 = 1 && 1 = 1")
-            .expect("tau solve for allowed case should not fail");
-        assert_eq!(sat_ok, allowed_ok);
-
-        let u_bad = 2;
-        let allowed_bad = pid_allowed(
-            setpoint, measured, e_prev, i_prev, kp, ki, kd, u_min, u_max, tol, u_bad,
-        );
-        assert!(!allowed_bad);
-
-        let sat_bad = engine
-            .solve_wff_with_tau("1 = 1 && 1 = 0")
-            .expect("tau solve for disallowed case should not fail");
-        assert_eq!(sat_bad, allowed_bad);
+        assert!(row(&state, &c).is_err());
+        c.params.insert("approved".into(), Value::Bool(true));
+        assert!(row(&state, &c).is_err());
+        assert!(TauPolicyEngine::new("unreachable")
+            .evaluate(&Hash32([0; 32]), &state, &[])
+            .is_err());
     }
 }

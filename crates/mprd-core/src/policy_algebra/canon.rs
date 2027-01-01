@@ -55,7 +55,7 @@ pub struct CanonicalPolicy {
 impl CanonicalPolicy {
     pub fn new(expr: PolicyExpr, limits: PolicyLimits) -> Result<Self> {
         limits.validate()?;
-        let expr = canonicalize(&expr, limits)?;
+        let expr = canonicalize(&expr, limits, false)?;
 
         let nodes = expr.node_count();
         if nodes > limits.max_nodes {
@@ -107,24 +107,32 @@ fn deny_if_rank(expr: &PolicyExpr) -> u8 {
     }
 }
 
-fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
+// Negation observes presence of *every* signal below it, even after a
+// short circuit. Keep the support of these subtrees through normalization.
+fn canonicalize(
+    expr: &PolicyExpr,
+    limits: PolicyLimits,
+    preserve_support: bool,
+) -> Result<PolicyExpr> {
     match expr {
         PolicyExpr::True | PolicyExpr::False | PolicyExpr::Atom(_) | PolicyExpr::DenyIf(_) => {
             Ok(expr.clone())
         }
         PolicyExpr::Not(child) => {
-            let c = canonicalize(child, limits)?;
+            let c = canonicalize(child, limits, true)?;
             match c {
                 PolicyExpr::True => Ok(PolicyExpr::False),
                 PolicyExpr::False => Ok(PolicyExpr::True),
-                PolicyExpr::Not(inner) => Ok(*inner),
+                // Double negation also requires complete signals. A disjunction
+                // can succeed on partial input, so do not unwrap it here.
+                PolicyExpr::Not(inner) if matches!(*inner, PolicyExpr::Atom(_)) => Ok(*inner),
                 other => Ok(PolicyExpr::Not(Box::new(other))),
             }
         }
         PolicyExpr::All(children) => {
             let mut flat: Vec<PolicyExpr> = Vec::new();
             for ch in children {
-                let c = canonicalize(ch, limits)?;
+                let c = canonicalize(ch, limits, preserve_support)?;
                 match c {
                     PolicyExpr::All(grand) => flat.extend(grand),
                     other => flat.push(other),
@@ -143,15 +151,18 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
             // Constant short-circuit is only safe when there is no veto (`DenyIf`) anywhere
             // in the subtree. Otherwise we would erase veto guards, changing DenyVeto vs DenySoft.
             let has_deny_if = flat.iter().any(|c| c.contains_deny_if());
-            if !has_deny_if && flat.iter().any(|c| matches!(c, PolicyExpr::False)) {
+            if !preserve_support
+                && !has_deny_if
+                && flat.iter().any(|c| matches!(c, PolicyExpr::False))
+            {
                 return Ok(PolicyExpr::False);
             }
             // Boolean contradiction elimination: x ∧ ¬x = False (safe only when no DenyIf is present anywhere).
-            if !has_deny_if && has_complement_pair(&flat) {
+            if !preserve_support && !has_deny_if && has_complement_pair(&flat) {
                 return Ok(PolicyExpr::False);
             }
             // Boolean absorption: x ∧ (x ∨ y) = x (safe only when no DenyIf is present anywhere).
-            if !has_deny_if {
+            if !preserve_support && !has_deny_if {
                 flat = absorb_in_all(flat);
             }
 
@@ -198,7 +209,7 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
         PolicyExpr::Any(children) => {
             let mut flat: Vec<PolicyExpr> = Vec::new();
             for ch in children {
-                let c = canonicalize(ch, limits)?;
+                let c = canonicalize(ch, limits, preserve_support)?;
                 match c {
                     PolicyExpr::Any(grand) => flat.extend(grand),
                     other => flat.push(other),
@@ -222,15 +233,15 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
             // no veto (`DenyIf`) anywhere in the subtree. Otherwise `DenyIf` must be preserved
             // as an absorbing deny guard.
             let has_deny_if = flat.iter().any(|c| c.contains_deny_if());
-            if !has_deny_if && flat.iter().any(|c| matches!(c, PolicyExpr::True)) {
+            if !preserve_support
+                && !has_deny_if
+                && flat.iter().any(|c| matches!(c, PolicyExpr::True))
+            {
                 return Ok(PolicyExpr::True);
             }
-            // Boolean tautology elimination: x ∨ ¬x = True (safe only when no DenyIf is present anywhere).
-            if !has_deny_if && has_complement_pair(&flat) {
-                return Ok(PolicyExpr::True);
-            }
+            // x ∨ ¬x can still deny when a signal is missing.
             // Boolean absorption: x ∨ (x ∧ y) = x (safe only when no DenyIf is present anywhere).
-            if !has_deny_if {
+            if !preserve_support && !has_deny_if {
                 flat = absorb_in_any(flat);
             }
 
@@ -273,7 +284,7 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
         PolicyExpr::Threshold { k, children } => {
             let mut canon_children: Vec<PolicyExpr> = Vec::with_capacity(children.len());
             for ch in children {
-                canon_children.push(canonicalize(ch, limits)?);
+                canon_children.push(canonicalize(ch, limits, preserve_support)?);
             }
 
             if canon_children.len() > limits.max_children {
@@ -284,8 +295,16 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
                 )));
             }
 
-            // Removing `False` is safe: it can never help satisfy the threshold.
-            canon_children.retain(|c| !matches!(c, PolicyExpr::False));
+            // Keep enough children to represent an impossible threshold.
+            // Its signals can still matter to an enclosing Not or a veto.
+            if canon_children
+                .iter()
+                .filter(|c| !matches!(c, PolicyExpr::False))
+                .count()
+                >= usize::from(*k)
+            {
+                canon_children.retain(|c| !matches!(c, PolicyExpr::False));
+            }
 
             // `True` always contributes 1 to the allow-count, so we can remove it and decrement k.
             // This is semantics-preserving even with veto semantics, because `True` carries no `DenyIf`.
@@ -332,7 +351,7 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
             if k_usize == 0 {
                 // Threshold(0, children) == True in the main semantics, but rewriting is only safe
                 // if it would not erase any DenyIf atoms (veto set). So require no DenyIf anywhere.
-                if !has_deny_if {
+                if !has_deny_if && (!preserve_support || keyed.is_empty()) {
                     return Ok(PolicyExpr::True);
                 }
             }
@@ -348,7 +367,7 @@ fn canonicalize(expr: &PolicyExpr, limits: PolicyLimits) -> Result<PolicyExpr> {
                 //
                 // This holds even with `DenyIf` (Neutral) children; we do not erase DenyIf atoms.
                 let xs = keyed.into_iter().map(|k| k.expr).collect();
-                return canonicalize(&PolicyExpr::Any(xs), limits);
+                return canonicalize(&PolicyExpr::Any(xs), limits, preserve_support);
             }
             if k_usize == keyed.len() {
                 // Threshold(n, xs) == All(xs) iff none of the children can be Neutral.

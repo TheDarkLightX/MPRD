@@ -124,12 +124,11 @@ impl Selector for ParetoSelector {
 
         let (chosen_index, chosen_action, _, _) = &pareto_front[0];
 
-        Ok(Decision {
-            chosen_index: *chosen_index,
-            chosen_action: (*chosen_action).clone(),
-            policy_hash: *policy_hash,
-            decision_commitment: Hash32([0u8; 32]), // Set by caller or Decision::new
-        })
+        Ok(Decision::selected(
+            *policy_hash,
+            *chosen_index,
+            (*chosen_action).clone(),
+        ))
     }
 }
 
@@ -204,12 +203,11 @@ impl Selector for EpsilonConstraintSelector {
 
         let (chosen_index, chosen_action, _) = &valid[0];
 
-        Ok(Decision {
-            chosen_index: *chosen_index,
-            chosen_action: (*chosen_action).clone(),
-            policy_hash: *policy_hash,
-            decision_commitment: Hash32([0u8; 32]),
-        })
+        Ok(Decision::selected(
+            *policy_hash,
+            *chosen_index,
+            (*chosen_action).clone(),
+        ))
     }
 }
 
@@ -359,12 +357,11 @@ impl Selector for MinimaxRegretSelector {
 
         let (chosen_index, chosen_action, _, _) = &regrets[0];
 
-        Ok(Decision {
-            chosen_index: *chosen_index,
-            chosen_action: (*chosen_action).clone(),
-            policy_hash: *policy_hash,
-            decision_commitment: Hash32([0u8; 32]),
-        })
+        Ok(Decision::selected(
+            *policy_hash,
+            *chosen_index,
+            (*chosen_action).clone(),
+        ))
     }
 }
 

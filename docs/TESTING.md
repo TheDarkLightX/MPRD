@@ -11,6 +11,28 @@ Related docs:
 - `docs/SECURITY_FUZZING.md` (internal fuzzing workflow)
 - `docs/TIER0_BOUNDARY_MATRIX.md` (explicit RC1 boundary-value inventory for critical surfaces)
 
+## Local integration and proof checks
+
+```bash
+export RISC0_SKIP_BUILD=1
+bash tools/install-local.sh
+mprd="$HOME/.local/bin/mprd-local"
+export TAU_BIN=$("$mprd" --tau-bin)
+python3 tools/check_dispatch.py "$mprd"
+python3 tools/policy/check_tau_contracts.py
+cargo test --locked -p mprd-zk --test tau_interpreter_output_tests
+cargo test --locked -p mprd-krr composition::tests -- --ignored
+PROPTEST_CASES=2048 cargo test --locked -p mprd-core --lib policy_algebra
+cargo test --locked --workspace --all-targets
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check
+(cd proofs/lean && lake build)
+bash proofs/mathlib/check.sh /path/to/mathlib4-v4.25.0
+VERUS=/path/to/verus python3 proofs/verus/check_dispatch.py
+```
+
+The independent Tau checker requires all ten shipped contracts. The Rust harness runs generated gates when TAU_BIN is set. The genesis interface test uses external/tau-testnet/genesis.tau when present and exercises a two-input fixture otherwise. The CLI checker uses temporary directories and independent processes for concurrent and restart cases. The Verus harness checks the production function bodies and rejects a change that gives the latest tied candidate priority. Run the [real guest test](SIGNED_OFFERS.md) separately.
+
 ## Unit tests (Rust): practical rules
 
 1) Test behavior, not implementation  

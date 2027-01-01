@@ -1,0 +1,13 @@
+{
+  "workflow": "release",
+  "step": 0,
+  "previous": null,
+  "epoch": 1,
+  "max_risk": 3,
+  "max_cost": 5,
+  "actions": [
+    {"label":"publish", "payload":"Publish release notes", "cost":2, "risk":9, "approved":false},
+    {"label":"review", "payload":"Review the release notes and record a decision", "cost":5, "risk":3, "approved":true},
+    {"label":"preview", "payload":"Prepare an internal preview", "cost":5, "risk":3, "approved":true}
+  ]
+}

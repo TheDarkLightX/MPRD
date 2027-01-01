@@ -82,6 +82,7 @@ fn read_regular_utf8_file_bounded(path: &FsPath, max_total_bytes: u64) -> anyhow
 
 mod events;
 mod http_middleware;
+mod production;
 mod util;
 
 use self::util::{
@@ -241,6 +242,7 @@ impl PolicyEngine for CliAllowAllPolicyEngine {
 
 #[derive(Clone)]
 struct AppState {
+    proof_slots: Arc<tokio::sync::Semaphore>,
     store: op_store::OperatorStore,
     store_dir: PathBuf,
     policy_dir: PathBuf,
@@ -285,7 +287,10 @@ impl orchestrator::ExecutionReadyBridge for SignedRegistryExecutionReadyBridge {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RunRequest {
+    #[serde(default)]
+    proposals: Option<Vec<String>>,
     #[serde(default)]
     state: Option<HashMap<String, serde_json::Value>>,
 }
@@ -400,6 +405,13 @@ async fn run_handler(
         }
     }
 
+    if state.insecure_demo && req.proposals.is_some() {
+        return Json(RunResponse {
+            success: false,
+            message: Some("signed offers require production mode".into()),
+        });
+    }
+    let labels = req.proposals.unwrap_or_default();
     let request_state = req.state;
 
     let store = state.store.clone();
@@ -407,7 +419,23 @@ async fn run_handler(
     let config = state.config.clone();
     let insecure_demo = state.insecure_demo;
 
+    // Keep the permit inside the blocking task even if its client disconnects.
+    // One CPU prover per service limits the working set and queueing latency.
+    let permit = if insecure_demo {
+        None
+    } else {
+        match state.proof_slots.try_acquire_owned() {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                return Json(RunResponse {
+                    success: false,
+                    message: Some("prover busy, retry later".into()),
+                })
+            }
+        }
+    };
     let join = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         if insecure_demo {
             // Keep the demo pipeline running, but record operator-facing detail so the UI can be wired.
             let fields = build_state_fields(request_state)
@@ -574,41 +602,11 @@ async fn run_handler(
             let json = read_regular_utf8_file_bounded(&registry_path, MAX_SERVE_JSON_FILE_BYTES).map_err(|e| mprd_core::MprdError::ExecutionError(format!("Failed to read registry state: {}", e)))?;
             let signed_registry: SignedRegistryStateV1 = serde_json::from_str(&json).map_err(|e| mprd_core::MprdError::ExecutionError(format!("Invalid registry state JSON: {}", e)))?;
 
-            // 3. Setup Policy/State Provider (Registry Bound)
-            // Note: In a real long-running node, we would use a dynamic registry provider.
-            // For now, we use the static provider loaded from the checkpoint.
-             let registry_provider = Arc::new(if insecure_demo {
-                 // Should be unreachable due to if check, but safe fallback
-                  SignedStaticRegistryStateProvider::new(signed_registry.clone(), registry_vk.clone())
-             } else {
-                  SignedStaticRegistryStateProvider::new(signed_registry.clone(), registry_vk.clone())
-             });
-
-            // 4. Setup Policy Engine (MPB + Registry)
-            // We use the MPB engine which enforces resource limits and deterministic execution.
-            // It needs the artifact store to load bytecode for approved policies.
-            let artifact_store = DirPolicyArtifactStore::new(artifacts_dir.clone());
-            // TODO: Wire up MpbPolicyEngine (it's in mprd-mpb or mprd-core).
-            // For this 'wire-up' task, we will stick to the Orchestrator's expected PolicyEngine trait.
-            // Since MpbPolicyEngine isn't strictly exported as a standalone trait impl in core yet,
-            // we will use the `Risc0` attested execution path which effectively *is* the policy engine
-            // in the ZK context.
-            //
-            // However, the orchestrator needs a host-side `PolicyEngine` to compute the *proposed* verdict
-            // before proving it.
-            // We'll use a `RegistryBoundPolicyEngine` if available, or fall back to a simple logic
-            // that mimics the guest logic for now.
-            //
-            // CRITICAL: The *Attestor* is what provides safety. The PolicyEngine is just for liveness/optimistic execution.
-            // Let's use the AllowAll engine for the *host* hint, but the strictly verified Attestor for the proof.
-            // The Attestor will fail if the policy (loaded from registry) actually denies it.
-            let policy_engine = CliAllowAllPolicyEngine; // HOST HINT ONLY.
-
-             // 5. Setup Proposer & State (from signed production snapshot)
+            let registry_provider = Arc::new(SignedStaticRegistryStateProvider::new(
+                signed_registry.clone(), registry_vk.clone()
+            ));
             let state_provider = load_signed_state_provider_from_config(&config)?;
-            // Propose a schema-valid v1 action type so the executor boundary can enforce
-            // preimage/limits/schema binding (fail-closed).
-            let proposer = SimpleProposer::single("noop", HashMap::new(), 0);
+            let artifact_store = DirPolicyArtifactStore::new(artifacts_dir);
 
             // 6. Setup Attestor (Real Risc0)
             // This is the heavy lifter. It proves (Policy(State, Candidate) -> Verdict)
@@ -617,9 +615,25 @@ async fn run_handler(
                 signed_registry.clone(),
                 registry_vk.clone(),
                 registry_vk.clone(), // Manifest key same as registry for now
-                artifact_store,
+                artifact_store.clone(),
                 MPB_FUEL_LIMIT_V1,
             ).map_err(|e| mprd_core::MprdError::ExecutionError(format!("Failed to create production attestor: {}", e)))?;
+
+            let authorization = mprd_zk::registry_state::RegistryStatePolicyAuthorizationProvider::new(
+                registry_provider.clone(), registry_vk.clone()
+            ).with_required_policy_source_mapping(true);
+            let policies=mprd_zk::policy_fetch::RegistryBoundMpbPolicyProvider::new(
+                policy_ref.clone(),Arc::new(authorization),Arc::new(artifact_store)
+            );
+            let plan = production::prepare(&state_provider, &labels, &policies)?;
+            let core_config = build_production_core_config(&config)?;
+            production::reject_used_slot(&core_config, &plan)?;
+            let checkpoint = mprd_zk::registry_state::RegistryStateProvider::get(registry_provider.as_ref())?;
+            if checkpoint.image_id_for_policy(&plan.policy) != Some(production::embedded_image()?) {
+                return Err(mprd_core::MprdError::ConfigError(
+                    "signed manifest differs from the embedded MPB guest".into()
+                ));
+            }
 
             // 7. Setup Token Factory (Real Signing)
             let token_factory = mprd_core::components::CryptoDecisionTokenFactory::new(signing_key);
@@ -631,6 +645,10 @@ async fn run_handler(
             }
 
             impl mprd_core::orchestrator::DecisionAuditRecorder for StoreAuditRecorder {
+                fn required(&self) -> bool {
+                    true
+                }
+
                 fn record_verified_decision(
                     &self,
                     token: &mprd_core::DecisionToken,
@@ -640,13 +658,13 @@ async fn run_handler(
                     verdicts: &[mprd_core::RuleVerdict],
                     decision: &mprd_core::Decision,
                 ) -> mprd_core::Result<()> {
+                    let binding_hash = mprd_core::execution_binding_vector_hash_v1(
+                        token, proof, state, candidates, verdicts, decision,
+                    )?;
                     let id = self
                         .store
                         .write_verified_decision(token, proof, state, candidates, verdicts, decision)
                         .map_err(|e| mprd_core::MprdError::ExecutionError(e.to_string()))?;
-                    let binding_hash = mprd_core::execution_binding_vector_hash_v1(
-                        token, proof, state, candidates, verdicts, decision,
-                    )?;
                     self.store
                         .write_execution_binding_vector_hash(&id, &binding_hash)
                         .map_err(|e| mprd_core::MprdError::ExecutionError(e.to_string()))?;
@@ -704,7 +722,6 @@ async fn run_handler(
              //
              // SECURITY: the executor is the side-effect chokepoint. Even in this single-process
              // node, wrap with the same fail-closed guards that production deployments require.
-             let core_config = build_production_core_config(&config)?;
 
              // Inner executor selection (side effects):
              // - `noop` => logs only
@@ -767,26 +784,31 @@ async fn run_handler(
                      }
                  };
              let guarded_executor =
-                 mprd_core::components::wrap_executor_with_guards(inner_executor, &core_config)?;
+                 mprd_core::components::wrap_signed_offer_executor(inner_executor, &core_config)?;
 
-             struct BoxedExecutor(Box<dyn mprd_core::ExecutorAdapter + Send + Sync>);
-             impl mprd_core::ExecutorAdapter for BoxedExecutor {
+             struct BoxedExecutor<'a> {
+                 inner: Box<dyn mprd_core::ExecutorAdapter + Send + Sync>,
+                 config: &'a super::MprdConfigFile,
+                 registry: &'a SignedRegistryStateV1,
+             }
+             impl mprd_core::ExecutorAdapter for BoxedExecutor<'_> {
                  fn execute(
                      &self,
-                     verified: &mprd_core::VerifiedBundle<'_>,
+                     _verified: &mprd_core::VerifiedBundle<'_>,
                  ) -> mprd_core::Result<mprd_core::ExecutionResult> {
-                     self.0.execute(verified)
+                     Err(mprd_core::MprdError::ExecutionError("signed serve requires execution readiness".into()))
                  }
 
                  fn execute_ready(
                      &self,
                      ready: &mprd_core::ExecutionReadyBundle<'_>,
                  ) -> mprd_core::Result<mprd_core::ExecutionResult> {
-                     self.0.execute_ready(ready)
+                     production::recheck_inputs(self.config, self.registry, &ready.token().state_hash, &ready.token().state_ref)?;
+                     self.inner.execute_ready(ready)
                  }
              }
 
-             let executor = BoxedExecutor(guarded_executor);
+             let executor = BoxedExecutor { inner: guarded_executor, config: &config, registry: &signed_registry };
              let ready_bridge = SignedRegistryExecutionReadyBridge {
                  signed_registry_state: signed_registry.clone(),
                  registry_state_verifying_key: registry_vk.clone(),
@@ -828,27 +850,18 @@ async fn run_handler(
              }
              let verifier = BoxedLocalVerifier(verifier);
 
-             // RUN IT
-             // This shipped production serve path is currently MPB-specific because it wires
-             // the registry-bound MPB attestor above. Select the first authorized MPB policy
-             // explicitly instead of assuming the first authorized policy matches.
-             let registry_state =
-                 mprd_zk::registry_state::RegistryStateProvider::get(registry_provider.as_ref())
-                     .unwrap();
-             let target_policy = select_production_serve_policy(&registry_state)?;
-
              orchestrator::run_once_with_ready_bridge(orchestrator::RunOnceInputs {
                 state_provider: &state_provider,
-                proposer: &proposer,
-                policy_engine: &policy_engine, // Host hint
+                proposer: &plan.proposer,
+                policy_engine: &plan.engine,
                 selector: &DefaultSelector,
                 token_factory: &token_factory,
                 attestor: &attestor, // REAL PROOF GENERATED HERE
                 verifier: &verifier,
                 executor: &executor,
-                policy_hash: &target_policy.policy_hash,
+                policy_hash: &plan.policy,
                 policy_ref,
-                nonce_or_tx_hash: None, // Generated internally if None
+                nonce_or_tx_hash: Some(plan.nonce),
                 metrics: None,
                 audit_recorder: Some(&audit),
             }, &ready_bridge)
@@ -1788,7 +1801,7 @@ fn validate_serve_startup_config(
     let state_provider = load_signed_state_provider_from_config(config)?;
     mprd_core::StateProvider::snapshot(&state_provider)?;
     let core_config = build_production_core_config(config)?;
-    let _ = mprd_core::components::wrap_executor_with_guards(
+    let _ = mprd_core::components::wrap_signed_offer_executor(
         Box::new(mprd_core::components::LoggingExecutorAdapter::new()),
         &core_config,
     )?;
@@ -3115,12 +3128,8 @@ async fn api_metrics(
         (prev_success as f64) * 100.0 / (prev_total as f64)
     };
 
-    let avg_latency = if total == 0 { 0 } else { latency_sum / total };
-    let prev_avg_latency = if prev_total == 0 {
-        0
-    } else {
-        prev_latency_sum / prev_total
-    };
+    let avg_latency = latency_sum.checked_div(total).unwrap_or(0);
+    let prev_avg_latency = prev_latency_sum.checked_div(prev_total).unwrap_or(0);
 
     let decisions_change = if prev_total == 0 {
         0.0
@@ -3387,6 +3396,17 @@ pub fn run(
     let config = config.unwrap_or_default();
     validate_serve_startup_config(&config, insecure_demo)?;
     validate_operator_api_auth_startup(&config, insecure_demo)?;
+    if !insecure_demo
+        && matches!(
+            config.mode.trim().to_ascii_lowercase().as_str(),
+            "trustless" | "private"
+        )
+    {
+        production::embedded_image()?;
+        if std::env::var_os("RISC0_DEV_MODE").is_some() {
+            anyhow::bail!("unset RISC0_DEV_MODE for production serve");
+        }
+    }
 
     let policy_dir = policy_dir.unwrap_or_else(|| {
         config
@@ -3404,6 +3424,7 @@ pub fn run(
     let store = op_store::OperatorStore::new(store_dir.clone())?;
     let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<String>(256);
     let state = AppState {
+        proof_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         store,
         store_dir,
         policy_dir,

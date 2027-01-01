@@ -31,9 +31,8 @@ fn build_governance_gate_onehot_suggested(limits: PolicyLimits) -> Result<Policy
     // fail-closed in Policy Algebra by requiring an explicit host-checked rail:
     // `governance_update_kind_invalid` must be present and false.
     //
-    // Why: expressing “exactly one of (a,b,c)” in the current algebra requires `Not(Atom)` which
-    // is not fail-closed under missing signals. We therefore keep the gate positive and enforce
-    // one-hot at the boundary (host), under a veto signal.
+    // Retain the host one-hot check as an independently attested veto. Changing
+    // this menu's signal interface would change existing policy commitments.
     let is_policy_tweak = PolicyExpr::atom("is_policy_tweak", limits)?;
     let is_safety_change = PolicyExpr::atom("is_safety_change", limits)?;
     let is_cap_expand = PolicyExpr::atom("is_cap_expand", limits)?;

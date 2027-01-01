@@ -415,11 +415,6 @@ impl ModelsMarketSnapshotV1 {
         }
 
         // Fail-closed: require already canonical (sorted by miner_pubkey, unique).
-        let mut miners = self.miners.clone();
-        miners.sort_by(|a, b| a.miner_pubkey.cmp(&b.miner_pubkey));
-        if miners != self.miners {
-            return Err(MarketError::SnapshotMinersNotCanonical);
-        }
         for w in self.miners.windows(2) {
             if w[0].miner_pubkey >= w[1].miner_pubkey {
                 return Err(MarketError::SnapshotMinersNotCanonical);
@@ -495,9 +490,7 @@ impl SignedModelsMarketSnapshotV1 {
         mut snapshot: ModelsMarketSnapshotV1,
     ) -> Result<Self, MprdError> {
         // Canonicalize miner ordering (fail-closed at signing time).
-        snapshot
-            .miners
-            .sort_by(|a, b| a.miner_pubkey.cmp(&b.miner_pubkey));
+        snapshot.miners.sort_by_key(|a| a.miner_pubkey);
         snapshot.snapshot_version = MODELS_MARKET_SNAPSHOT_VERSION_V1;
 
         let tmp = SignedModelsMarketSnapshotV1 {

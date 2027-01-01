@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use tower::ServiceExt;
 
-fn test_state(tmp: &tempfile::TempDir) -> AppState {
+pub(super) fn test_state(tmp: &tempfile::TempDir) -> AppState {
     let policy_dir = tmp.path().join("policies");
     std::fs::create_dir_all(&policy_dir).expect("policy dir");
 
@@ -32,6 +32,7 @@ fn test_state(tmp: &tempfile::TempDir) -> AppState {
     let (live_tx, _live_rx) = tokio::sync::broadcast::channel::<String>(16);
 
     AppState {
+        proof_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         store,
         store_dir,
         policy_dir,

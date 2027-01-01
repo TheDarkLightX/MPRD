@@ -8,46 +8,45 @@
 # ============================================================================
 
 # Inputs
-i_vote               : sbf = in file("inputs/vote.in").
-i_has_stake          : sbf = in file("inputs/has_stake.in").
+i_vote               : sbf := in file("inputs/vote.in").
+i_has_stake          : sbf := in file("inputs/has_stake.in").
 
 # State - conviction accumulation
-o_voted_1_ago        : sbf = out file("outputs/voted_1_ago.out").
-o_voted_2_ago        : sbf = out file("outputs/voted_2_ago.out").
-o_voted_3_ago        : sbf = out file("outputs/voted_3_ago.out").
+o_voted_1_ago        : sbf := out file("outputs/voted_1_ago.out").
+o_voted_2_ago        : sbf := out file("outputs/voted_2_ago.out").
+o_voted_3_ago        : sbf := out file("outputs/voted_3_ago.out").
 
 # Conviction levels
-o_partial            : sbf = out file("outputs/partial.out").
-o_full               : sbf = out file("outputs/full.out").
-o_passed             : sbf = out file("outputs/passed.out").
+o_partial            : sbf := out file("outputs/partial.out").
+o_full               : sbf := out file("outputs/full.out").
+o_passed             : sbf := out file("outputs/passed.out").
 
-defs
-r (
+# Echo each conditional input so Tau consumes a frame even when the guard is false.
+o_seen_has_stake : sbf := out file("outputs/seen_has_stake.out").
+
+always (
+    (o_seen_has_stake[0] = i_has_stake[0]) &&
+    (o_seen_has_stake[t] = i_has_stake[t]) &&
     # Initialize
     (o_voted_1_ago[0] = 0) &&
     (o_voted_2_ago[0] = 0) &&
     (o_voted_3_ago[0] = 0) &&
-    
+    (o_partial[0] = 0) && (o_full[0] = 0) && (o_passed[0] = 0) &&
+
     # Track voting history
     (o_voted_1_ago[t] = i_vote[t-1]) &&
     (o_voted_2_ago[t] = o_voted_1_ago[t-1]) &&
     (o_voted_3_ago[t] = o_voted_2_ago[t-1]) &&
-    
+
     # Partial conviction: 2+ consecutive steps
     (o_partial[t] = i_vote[t] & o_voted_1_ago[t]) &&
-    
+
     # Full conviction: 3+ consecutive steps
     (o_full[t] = i_vote[t] & o_voted_1_ago[t] & o_voted_2_ago[t]) &&
-    
+
     # Pass: full conviction + stake
     (o_passed[t] = o_full[t] & i_has_stake[t])
-)
-n
-n
-n
-n
-n
-q
+).
 
 # ============================================================================
 # Conviction Levels:

@@ -57,10 +57,10 @@ enum Commands {
         action: PolicyCommands,
     },
 
-    /// Run the MPRD pipeline
+    /// Evaluate local Tau dispatch, enqueue a decision or deliver a committed text file
     Run {
-        /// Policy hash to use
-        #[arg(short, long)]
+        /// dispatch-v1 or the pinned dispatch hash. Demo mode takes an explicit hash.
+        #[arg(short, long, default_value = "dispatch-v1")]
         policy: String,
 
         /// State file (JSON)
@@ -68,7 +68,7 @@ enum Commands {
         state: PathBuf,
 
         /// Candidates file (JSON)
-        #[arg(short, long)]
+        #[arg(short = 'a', long)]
         candidates: PathBuf,
 
         /// Execute the selected action (otherwise dry run)
@@ -83,9 +83,15 @@ enum Commands {
         #[arg(long)]
         decision_out: Option<PathBuf>,
 
-        /// Allow insecure demo behavior (allow-all policy evaluation and placeholder execution).
-        ///
-        /// This flag is required until production policy evaluation + verification are wired.
+        /// Operator-owned queue root. Required to publish or check a predecessor.
+        #[arg(long)]
+        outbox: Option<PathBuf>,
+
+        /// Verify an existing queue item and write its exact payload as workflow/step.txt
+        #[arg(long, requires_all = ["outbox","execute"])]
+        materialize: Option<PathBuf>,
+
+        /// Allow the legacy allow-all demonstration. Dry run only.
         #[arg(long, default_value_t = false)]
         insecure_demo: bool,
     },
@@ -146,7 +152,7 @@ enum Commands {
         state: PathBuf,
 
         /// Candidates file (JSON)
-        #[arg(short, long)]
+        #[arg(short = 'a', long)]
         candidates: PathBuf,
 
         /// Output proof file
@@ -559,7 +565,7 @@ enum PolicyCommands {
         format: String,
     },
 
-    /// Validate a policy file
+    /// Check that Tau can generate an artifact without building or running it
     Validate {
         /// Policy file to validate
         #[arg(short, long)]
@@ -747,8 +753,17 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize logging
-    let filter = if cli.verbose { "debug" } else { "info" };
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let filter = if cli.verbose {
+        "debug"
+    } else if matches!(&cli.command, Commands::Run { .. }) {
+        "warn"
+    } else {
+        "info"
+    };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
 
     match cli.command {
         Commands::Init {
@@ -760,7 +775,7 @@ fn main() -> Result<()> {
             PolicyCommands::Add { file, name } => commands::policy::add(file, name, cli.config),
             PolicyCommands::List { format } => commands::policy::list(format, cli.config),
             PolicyCommands::Get { hash, format } => commands::policy::get(hash, format, cli.config),
-            PolicyCommands::Validate { file } => commands::policy::validate(file),
+            PolicyCommands::Validate { file } => commands::policy::validate(file, cli.config),
             PolicyCommands::Verify { file, cases } => {
                 commands::policy_verify::run(file, cases, cli.config)
             }
@@ -796,6 +811,8 @@ fn main() -> Result<()> {
             execute,
             format,
             decision_out,
+            outbox,
+            materialize,
             insecure_demo,
         } => commands::run::run(
             policy,
@@ -804,6 +821,8 @@ fn main() -> Result<()> {
             execute,
             format,
             decision_out,
+            outbox,
+            materialize,
             insecure_demo,
             cli.config,
         ),

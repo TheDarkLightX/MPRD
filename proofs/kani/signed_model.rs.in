@@ -1,0 +1,129 @@
+// IO model for one slot. Every bit is independently symbolic. Filesystem
+// operations are sequential per key, and durable insertion is exclusive.
+// No network, filesystem, clock implementation or cryptography is modeled.
+#![allow(dead_code, unused_variables, private_interfaces)]
+use std::cell::Cell;
+use anti_replay::{NonceClaim, NonceValidator, ReplayClearanceWitnessV1};
+#[derive(Debug)]
+enum MprdError { ExecutionError(String) }
+type Result<T> = std::result::Result<T, MprdError>;
+fn require(b:bool) -> Result<()> {
+    if b { Ok(()) } else { Err(MprdError::ExecutionError(String::new())) }
+}
+struct DecisionToken { policy_hash:u8, nonce_or_tx_hash:u8, timestamp_ms:i64, action:u8 }
+struct ExecutionResult { success: bool }
+#[derive(Clone, Default)]
+struct Admission { replay_clearance:Option<ReplayClearanceWitnessV1> }
+impl Admission {
+    // ENRICH_BODY
+}
+#[derive(Clone)]
+struct Packet { executor_admission: Option<Admission> }
+#[derive(Clone)]
+struct ExecutionReadyBundle<'a> { packet:Packet, token:&'a DecisionToken }
+impl ExecutionReadyBundle<'_> { fn token(&self) -> &DecisionToken { self.token } }
+// PREPARE_BODY
+
+struct Trace {
+    flags:Cell<u16>, durable:Cell<bool>, sent:Cell<u8>, key:(u8,u8),
+    expected_action:Cell<u8>,
+}
+impl Trace {
+    fn ok(&self, bit:u16) -> bool { self.flags.get() & (1u16 << bit) != 0 }
+}
+struct File<'a>(&'a Trace);
+impl<'a> File<'a> {
+    fn open(t:&&'a Trace) -> std::result::Result<Self,u8> {
+        if t.ok(0) { Ok(Self(*t)) } else { Err(0) }
+    }
+    fn lock(&self) -> std::result::Result<(),u8> { self.0.ok(1).then_some(()).ok_or(1) }
+}
+struct FileNonceStore<'a> { root:&'a Trace }
+impl FileNonceStore<'_> {
+    fn store(&self, policy:&u8, nonce:&u8, _:i64) -> Result<()> {
+        let t = self.root;
+        assert!((*policy,*nonce) == t.key);
+        require(!t.durable.get() && t.ok(7))?;
+        t.durable.set(true);
+        require(t.ok(8)) // sync error can leave a file but cannot permit dispatch
+    }
+}
+struct PersistentNonceTracker<S> { store:S, config:bool }
+impl PersistentNonceTracker<FileNonceStore<'_>> {
+    fn validate(&self, _: &DecisionToken) -> Result<()> { require(self.store.root.ok(2)) }
+    fn validate_and_claim(&self, _: &DecisionToken) -> Result<NonceClaim> {
+        require(self.store.root.ok(5))?;
+        Ok(NonceClaim::NotClaimed)
+    }
+    fn current_time_ms() -> Result<i64> { Ok(0) }
+}
+fn validate_timestamp(clock:&bool, _:i64, _:i64) -> Result<()> { require(*clock) }
+mod anti_replay {
+    use super::*;
+    pub trait NonceValidator {
+        fn validate(&self, t:&DecisionToken) -> Result<()>;
+        fn validate_and_claim(&self,t:&DecisionToken) -> Result<NonceClaim>;
+        fn mark_used(&self,t:&DecisionToken) -> Result<()>;
+        fn cleanup(&self);
+    }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    // REPLAY_BODY
+}
+struct SignedSlotTracker<'a>(PersistentNonceTracker<FileNonceStore<'a>>);
+impl SignedSlotTracker<'_> {
+    fn check_capacity(&self) -> std::result::Result<bool,u8> {
+        let t = self.0.store.root;
+        if t.ok(3) { Ok(t.ok(4)) } else { Err(3) }
+    }
+}
+// Retain the real error branches without verifying the formatting library.
+macro_rules! format { ($($token:tt)*) => { String::new() } }
+// CLAIM_BODY
+struct Validator<'a>(SignedSlotTracker<'a>);
+impl Validator<'_> { fn as_ref(&self) -> &dyn NonceValidator { &self.0 } }
+struct Sink<'a>(&'a Trace);
+impl Sink<'_> {
+    fn execute_ready(&self,r:&ExecutionReadyBundle<'_>) -> Result<ExecutionResult> {
+        let t = self.0;
+        assert!(t.durable.get() && t.flags.get() & 0x1ff == 0x1ff);
+        assert!(r.token.action == t.expected_action.get());
+        assert!((r.token.policy_hash,r.token.nonce_or_tx_hash) == t.key);
+        assert!(r.packet.executor_admission.as_ref().unwrap().replay_clearance.unwrap().claim()
+                == NonceClaim::Claimed);
+        assert!(t.sent.get()==0);
+        t.sent.set(t.sent.get()+1);
+        require(t.ok(9))?;
+        Ok(ExecutionResult { success:t.ok(10) })
+    }
+}
+struct Boxed<'a> { inner:Sink<'a>, nonce_validator:Validator<'a> }
+impl Boxed<'_> {
+    // READY_BODY
+}
+
+fn attempt(t:&Trace) {
+    t.flags.set(kani::any());
+    t.expected_action.set(kani::any());
+    let before = t.durable.get();
+    let count = t.sent.get();
+    let token = DecisionToken {policy_hash:t.key.0, nonce_or_tx_hash:t.key.1,
+                               timestamp_ms:kani::any(),action:t.expected_action.get()};
+    let packet = Packet{executor_admission:if kani::any(){None}else{Some(Admission::default())}};
+    let v = SignedSlotTracker(PersistentNonceTracker { store:FileNonceStore{root:t},config:t.ok(6) });
+    let executor = Boxed {inner:Sink(t), nonce_validator:Validator(v)};
+    let r=executor.execute_ready(&ExecutionReadyBundle{packet,token:&token});
+    let send = !before && t.flags.get() & 0x1ff == 0x1ff;
+    assert!(t.sent.get() == count + u8::from(send));
+    assert!(r.is_ok() == (send && t.ok(9)));
+    if let Ok(outcome)=r { assert!(outcome.success == t.ok(10)); }
+    assert!(!before || t.durable.get());
+}
+
+#[kani::proof]
+fn signed_ready_twice() {
+    let trace = Trace {flags:Cell::new(0),durable:Cell::new(kani::any()), sent:Cell::new(0),
+                       key:kani::any(), expected_action:Cell::new(0)};
+    attempt(&trace);
+    attempt(&trace);
+    assert!(trace.sent.get()<=1);
+}

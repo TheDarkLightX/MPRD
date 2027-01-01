@@ -486,11 +486,10 @@ mod tests {
                                 kinds.push(Kind::Expire(sid));
                             }
                         }
-                        SlotPhase::Expired => {
-                            if slot.deadline() < m.now() {
+                        SlotPhase::Expired
+                            if slot.deadline() < m.now() => {
                                 kinds.push(Kind::Slash(sid));
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -506,7 +505,7 @@ mod tests {
                         let p: ProverId = bs.next_u64();
                         let deposit: Amount = (bs.next() as u64) % 10_000u64;
                         let delta: Time = 1 + ((bs.next() as u64) % 50u64);
-                        let deadline = m.now().checked_add(delta).unwrap_or(u64::MAX);
+                        let deadline = m.now().saturating_add(delta);
                         let job_hash: Hash32 = bs.next_u64();
 
                         Action::Commit {

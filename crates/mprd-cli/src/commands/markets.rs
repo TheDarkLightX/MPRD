@@ -144,7 +144,7 @@ fn build_snapshot_from_epoch_input(
         })
         .collect();
 
-    miners.sort_by(|a, b| a.miner_pubkey.cmp(&b.miner_pubkey));
+    miners.sort_by_key(|a| a.miner_pubkey);
     for w in miners.windows(2) {
         if w[0].miner_pubkey >= w[1].miner_pubkey {
             return Err(BuildSnapshotError::MinersNotSortedOrUnique);

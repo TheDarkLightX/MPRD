@@ -48,7 +48,7 @@ impl AntiReplayConfig {
     /// Create a new AntiReplayConfig with validation.
     ///
     /// # Security
-    /// Validates that `nonce_retention_ms >= max_token_age_ms + max_future_skew_ms`.
+    /// Validates that `nonce_retention_ms > max_token_age_ms + max_future_skew_ms`.
     /// This ensures nonces are retained for at least as long as tokens could be valid,
     /// preventing replay attacks in the gap between token validity and nonce expiry.
     ///
@@ -60,14 +60,6 @@ impl AntiReplayConfig {
         max_future_skew_ms: i64,
         max_tracked_nonces: usize,
     ) -> Result<Self> {
-        let min_retention = max_token_age_ms.saturating_add(max_future_skew_ms);
-        if nonce_retention_ms < min_retention {
-            return Err(MprdError::ConfigError(format!(
-                "nonce_retention_ms ({}) must be >= max_token_age_ms ({}) + max_future_skew_ms ({}) = {} \
-                to prevent replay attacks in the validity-retention gap",
-                nonce_retention_ms, max_token_age_ms, max_future_skew_ms, min_retention
-            )));
-        }
         if max_token_age_ms <= 0 {
             return Err(MprdError::ConfigError(
                 "max_token_age_ms must be positive".into(),
@@ -77,6 +69,18 @@ impl AntiReplayConfig {
             return Err(MprdError::ConfigError(
                 "max_future_skew_ms cannot be negative".into(),
             ));
+        }
+        let min_retention = max_token_age_ms as i128 + max_future_skew_ms as i128 + 1;
+        if !crate::execution_laws::covers_window(
+            max_token_age_ms,
+            max_future_skew_ms,
+            nonce_retention_ms,
+        ) {
+            return Err(MprdError::ConfigError(format!(
+                "nonce_retention_ms ({}) must be >= max_token_age_ms ({}) + max_future_skew_ms ({}) + 1 = {} \
+                to prevent replay attacks in the validity-retention gap",
+                nonce_retention_ms, max_token_age_ms, max_future_skew_ms, min_retention
+            )));
         }
         if max_tracked_nonces == 0 {
             return Err(MprdError::ConfigError(
@@ -935,7 +939,7 @@ fn redis_read_value(reader: &mut impl Read) -> Result<RedisValue> {
             reader
                 .read_exact(&mut crlf)
                 .map_err(|e| MprdError::ExecutionError(format!("Redis read CRLF failed: {}", e)))?;
-            if crlf != [b'\r', b'\n'] {
+            if crlf != *b"\r\n" {
                 return Err(MprdError::ExecutionError("Redis bulk missing CRLF".into()));
             }
             Ok(RedisValue::Bulk(Some(data)))
@@ -1055,6 +1059,28 @@ impl<S: DistributedNonceStore> DistributedNonceTracker<S> {
     }
 }
 
+fn validate_timestamp(config: &AntiReplayConfig, now: i64, issued: i64) -> Result<()> {
+    use crate::execution_laws::{freshness, Freshness};
+    let age = config.max_token_age_ms;
+    let skew = config.max_future_skew_ms;
+    if !crate::execution_laws::covers_window(age, skew, config.nonce_retention_ms) {
+        return Err(MprdError::ConfigError(
+            "invalid token lifetime or nonce retention".into(),
+        ));
+    }
+    match freshness(now, issued, age, skew) {
+        Freshness::Current => Ok(()),
+        Freshness::Expired => Err(MprdError::TokenExpired {
+            age_ms: now.saturating_sub(issued),
+            max_age_ms: age,
+        }),
+        Freshness::Future => Err(MprdError::TokenFromFuture {
+            skew_ms: issued.saturating_sub(now),
+        }),
+        Freshness::Invalid => Err(MprdError::ConfigError("invalid freshness limits".into())),
+    }
+}
+
 impl<S: DistributedNonceStore> NonceValidator for DistributedNonceTracker<S> {
     fn validate(&self, token: &DecisionToken) -> Result<()> {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1065,19 +1091,7 @@ impl<S: DistributedNonceStore> NonceValidator for DistributedNonceTracker<S> {
             .as_millis() as i64;
 
         // Check timestamp bounds
-        let age_ms = now_ms - token.timestamp_ms;
-        if age_ms > self.config.max_token_age_ms {
-            return Err(MprdError::TokenExpired {
-                age_ms,
-                max_age_ms: self.config.max_token_age_ms,
-            });
-        }
-        if age_ms < -self.config.max_future_skew_ms {
-            return Err(MprdError::ExecutionError(format!(
-                "token timestamp too far in future: {}ms",
-                -age_ms
-            )));
-        }
+        validate_timestamp(&self.config, now_ms, token.timestamp_ms)?;
 
         // Check if nonce is already claimed (without claiming yet)
         if self
@@ -1101,19 +1115,7 @@ impl<S: DistributedNonceStore> NonceValidator for DistributedNonceTracker<S> {
             .as_millis() as i64;
 
         // Check timestamp bounds (same as `validate` but without the TOCTOU gap).
-        let age_ms = now_ms - token.timestamp_ms;
-        if age_ms > self.config.max_token_age_ms {
-            return Err(MprdError::TokenExpired {
-                age_ms,
-                max_age_ms: self.config.max_token_age_ms,
-            });
-        }
-        if age_ms < -self.config.max_future_skew_ms {
-            return Err(MprdError::ExecutionError(format!(
-                "token timestamp too far in future: {}ms",
-                -age_ms
-            )));
-        }
+        validate_timestamp(&self.config, now_ms, token.timestamp_ms)?;
 
         // CBC gate: enforce a bounded, fail-closed nonce lifecycle discipline.
         let mut lifecycle = self
@@ -1351,6 +1353,79 @@ impl PersistentNonceStore for FileNonceStore {
     }
 }
 
+/// One non-expiring attempt per (policy, signed snapshot nonce). Exclusive to
+/// signed offers on one operator-owned local filesystem. The generic file
+/// tracker still supports mark-on-success and time-based reclamation.
+/// Never point both modes at the same live directory.
+pub(crate) struct SignedSlotTracker(PersistentNonceTracker<FileNonceStore>);
+
+impl SignedSlotTracker {
+    pub(crate) fn new(root: &str, config: AntiReplayConfig) -> Result<Self> {
+        let store = FileNonceStore::new(root)?;
+        Ok(Self(PersistentNonceTracker::new(store, config)))
+    }
+
+    // The lock serializes the capacity decision across processes. A file
+    // created by a worker that died mid-write also counts as used. No stat or
+    // timestamp read is needed for individual reservations.
+    fn check_capacity(&self) -> std::io::Result<bool> {
+        let mut remaining = self.0.config.max_tracked_nonces;
+        for policy in fs::read_dir(&self.0.store.root)? {
+            let policy = policy?;
+            if !policy.file_type()?.is_dir() {
+                return Err(std::io::Error::other(
+                    "unexpected entry in signed slot store",
+                ));
+            }
+            for entry in fs::read_dir(policy.path())? {
+                entry?;
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(remaining > 0)
+    }
+}
+
+impl NonceValidator for SignedSlotTracker {
+    fn validate(&self, token: &DecisionToken) -> Result<()> {
+        self.0.validate(token)
+    }
+
+    fn validate_and_claim(&self, token: &DecisionToken) -> Result<NonceClaim> {
+        let io = |e| MprdError::ExecutionError(format!("signed slot store: {e}"));
+        let lock = File::open(&self.0.store.root).map_err(io)?;
+        lock.lock().map_err(io)?;
+        self.validate(token)?;
+        if !self.check_capacity().map_err(io)? {
+            return Err(MprdError::ExecutionError(
+                "signed slot capacity exhausted".into(),
+            ));
+        }
+        // Recheck the clock after lock acquisition and counting. Validate the
+        // lifecycle before creating the durable, exclusive attempt record.
+        self.0.validate_and_claim(token)?;
+        let now = PersistentNonceTracker::<FileNonceStore>::current_time_ms()?;
+        validate_timestamp(&self.0.config, now, token.timestamp_ms)?;
+        self.0
+            .store
+            .store(&token.policy_hash, &token.nonce_or_tx_hash, now)?;
+        Ok(NonceClaim::Claimed)
+    }
+
+    fn mark_used(&self, _: &DecisionToken) -> Result<()> {
+        Err(MprdError::ExecutionError(
+            "signed slots must be reserved before execution".into(),
+        ))
+    }
+
+    fn cleanup(&self) {
+        // Snapshot identity outlives a freshly issued decision token.
+    }
+}
+
 /// Persistent nonce tracker that uses a durable store.
 ///
 /// # Security
@@ -1388,18 +1463,7 @@ impl<S: PersistentNonceStore> PersistentNonceTracker<S> {
 impl<S: PersistentNonceStore> NonceValidator for PersistentNonceTracker<S> {
     fn validate(&self, token: &DecisionToken) -> Result<()> {
         let now_ms = Self::current_time_ms()?;
-        let age = now_ms - token.timestamp_ms;
-
-        if age > self.config.max_token_age_ms {
-            return Err(MprdError::TokenExpired {
-                age_ms: age,
-                max_age_ms: self.config.max_token_age_ms,
-            });
-        }
-
-        if age < -self.config.max_future_skew_ms {
-            return Err(MprdError::TokenFromFuture { skew_ms: -age });
-        }
+        validate_timestamp(&self.config, now_ms, token.timestamp_ms)?;
 
         // Check persistent store for replay
         if self
@@ -1432,7 +1496,7 @@ impl<S: PersistentNonceStore> NonceValidator for PersistentNonceTracker<S> {
         let count = self.store.count()?;
         if count >= self.config.max_tracked_nonces {
             // Try to clean up expired first
-            let cutoff = now_ms - self.config.nonce_retention_ms;
+            let cutoff = now_ms.saturating_sub(self.config.nonce_retention_ms);
             self.store.remove_expired(cutoff)?;
 
             // Check again
@@ -1461,7 +1525,7 @@ impl<S: PersistentNonceStore> NonceValidator for PersistentNonceTracker<S> {
 
     fn cleanup(&self) {
         if let Ok(now_ms) = Self::current_time_ms() {
-            let cutoff = now_ms - self.config.nonce_retention_ms;
+            let cutoff = now_ms.saturating_sub(self.config.nonce_retention_ms);
             let _ = self.store.remove_expired(cutoff);
         }
     }
@@ -1556,20 +1620,7 @@ impl NonceValidator for InMemoryNonceTracker {
         self.warn_if_production();
 
         let now_ms = Self::current_time_ms()?;
-        let age = now_ms - token.timestamp_ms;
-
-        // Check if token is too old
-        if age > self.config.max_token_age_ms {
-            return Err(MprdError::TokenExpired {
-                age_ms: age,
-                max_age_ms: self.config.max_token_age_ms,
-            });
-        }
-
-        // Check if token is from the future (beyond allowed skew)
-        if age < -self.config.max_future_skew_ms {
-            return Err(MprdError::TokenFromFuture { skew_ms: -age });
-        }
+        validate_timestamp(&self.config, now_ms, token.timestamp_ms)?;
 
         // SECURITY: replay check is a read-side check and therefore subject to TOCTOU.
         // Correctness relies on re-checking inside `mark_used` under a write lock.
@@ -1624,7 +1675,9 @@ impl NonceValidator for InMemoryNonceTracker {
         if used.len() >= self.config.max_tracked_nonces {
             // SECURITY: storage is bounded. We attempt to prune expired entries first; if still at
             // capacity, we fail closed rather than silently dropping replay protection.
-            let cutoff = entry.used_at_ms - self.config.nonce_retention_ms;
+            let cutoff = entry
+                .used_at_ms
+                .saturating_sub(self.config.nonce_retention_ms);
             used.retain(|_, existing| existing.used_at_ms > cutoff);
 
             if used.len() >= self.config.max_tracked_nonces {
@@ -1642,7 +1695,7 @@ impl NonceValidator for InMemoryNonceTracker {
         let Ok(now_ms) = Self::current_time_ms() else {
             return;
         };
-        let cutoff = now_ms - self.config.nonce_retention_ms;
+        let cutoff = now_ms.saturating_sub(self.config.nonce_retention_ms);
 
         // Best effort cleanup - if lock is poisoned, skip cleanup
         if let Ok(mut used) = self.used.write() {
@@ -1778,6 +1831,91 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    #[test]
+    fn signed_slot_serializes_competing_actions_and_preserves_capacity() {
+        let root = new_temp_dir("competing_slots");
+        let now = PersistentNonceTracker::<FileNonceStore>::current_time_ms().unwrap();
+        let cfg = AntiReplayConfig {
+            max_tracked_nonces: 1,
+            ..Default::default()
+        };
+        let tracker = || SignedSlotTracker::new(root.to_str().unwrap(), cfg.clone()).unwrap();
+        assert!(tracker().validate_and_claim(&dummy_token(7, 0)).is_err());
+        let start = std::sync::Barrier::new(12);
+        let contenders = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for i in 0..12u8 {
+                let mut token = dummy_token(7, now);
+                token.chosen_action_hash = Hash32([i; 32]);
+                let gate = tracker();
+                let start = &start;
+                jobs.push(scope.spawn(move || {
+                    start.wait();
+                    gate.validate_and_claim(&token)
+                }));
+            }
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            contenders
+                .iter()
+                .filter(|v| matches!(v, Ok(NonceClaim::Claimed)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            contenders
+                .iter()
+                .filter(|v| matches!(v, Err(MprdError::NonceReplay { .. })))
+                .count(),
+            11
+        );
+        tracker().cleanup();
+        assert!(matches!(
+            tracker().validate_and_claim(&dummy_token(7, now)),
+            Err(MprdError::NonceReplay { .. })
+        ));
+        assert!(tracker()
+            .validate_and_claim(&dummy_token(8, now))
+            .unwrap_err()
+            .to_string()
+            .contains("capacity"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn signed_slot_survives_exit_before_sink_acknowledges() {
+        const CHILD: &str = "MPRD_TEST_SIGNED_SLOT_EXIT";
+        let now = PersistentNonceTracker::<FileNonceStore>::current_time_ms().unwrap();
+        let mut token = dummy_token(9, now);
+        if let Some(root) = std::env::var_os(CHILD) {
+            let gate = SignedSlotTracker::new(root.to_str().unwrap(), AntiReplayConfig::default())
+                .unwrap();
+            assert_eq!(
+                gate.validate_and_claim(&token).unwrap(),
+                NonceClaim::Claimed
+            );
+            std::process::exit(79);
+        }
+        let root = new_temp_dir("exit_slot");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("signed_slot_survives_exit_before_sink_acknowledges")
+            .env(CHILD, &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(79));
+        token.chosen_action_hash = Hash32([0xff; 32]);
+        let restarted =
+            SignedSlotTracker::new(root.to_str().unwrap(), AntiReplayConfig::default()).unwrap();
+        assert!(matches!(
+            restarted.validate_and_claim(&token),
+            Err(MprdError::NonceReplay { .. })
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1959,10 +2097,30 @@ mod tests {
     }
 
     #[test]
+    fn freshness_endpoints_and_full_width() {
+        let cfg = AntiReplayConfig::new(10, 16, 5, 1).unwrap();
+        for issued in [90, 105] {
+            assert!(validate_timestamp(&cfg, 100, issued).is_ok());
+        }
+        for issued in [89, 106] {
+            assert!(validate_timestamp(&cfg, 100, issued).is_err());
+        }
+        assert!(matches!(
+            validate_timestamp(&cfg, i64::MAX, i64::MIN),
+            Err(MprdError::TokenExpired { .. })
+        ));
+        assert!(matches!(
+            validate_timestamp(&cfg, i64::MIN, i64::MAX),
+            Err(MprdError::TokenFromFuture { .. })
+        ));
+        assert!(AntiReplayConfig::new(10, 15, 5, 1).is_err());
+        assert!(AntiReplayConfig::new(i64::MAX, i64::MAX, 5, 1).is_err());
+    }
+
+    #[test]
     fn capacity_exhaustion_rejected() {
         let config = AntiReplayConfig {
             max_tracked_nonces: 1,
-            nonce_retention_ms: 60_000,
             ..Default::default()
         };
         let tracker = InMemoryNonceTracker::with_config(config);

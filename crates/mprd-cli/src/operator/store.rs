@@ -1885,7 +1885,7 @@ mod tests {
                 &old_token,
                 &proof,
                 &state,
-                &[candidate.clone()],
+                std::slice::from_ref(&candidate),
                 &verdicts,
                 &decision,
             )

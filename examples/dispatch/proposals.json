@@ -1,0 +1,5 @@
+[
+  {"label":"publish", "score":100},
+  {"label":"review", "score":80},
+  {"label":"preview", "score":80}
+]

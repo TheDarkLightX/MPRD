@@ -5,6 +5,7 @@ edition = "2021"
 description = "Production adapters for MPRD executors, storage, and external integrations"
 
 [dependencies]
+tempfile = "3"
 mprd-core = { path = "../mprd-core" }
 mprd-models-market = { path = "../mprd-models-market" }
 serde = { version = "1.0", features = ["derive"] }
@@ -16,6 +17,3 @@ thiserror = "1.0"
 tracing = "0.1"
 sha2 = "0.10"
 nom = "7"
-
-[dev-dependencies]
-tempfile = "3.0"

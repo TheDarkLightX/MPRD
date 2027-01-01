@@ -43,6 +43,22 @@ use risc0_zkvm::{default_prover, ExecutorEnv, Receipt};
 // Configuration
 // =============================================================================
 
+fn witness_env(input: &impl serde::Serialize) -> Result<ExecutorEnv<'static>> {
+    let words = risc0_zkvm::serde::to_vec(input)
+        .map_err(|e| MprdError::ZkError(format!("Failed to encode input: {e}")))?;
+    if words.is_empty() || words.len() > mprd_risc0_shared::MAX_WITNESS_WORDS {
+        return Err(MprdError::InvalidInput(
+            "witness word count out of bounds".into(),
+        ));
+    }
+    ExecutorEnv::builder()
+        .segment_limit_po2(18)
+        .write_slice(&[words.len() as u32])
+        .write_slice(&words)
+        .build()
+        .map_err(|e| MprdError::ZkError(format!("Failed to build env: {e}")))
+}
+
 fn validate_embedded_methods(guest_elf: &'static [u8], image_id: [u8; 32]) -> Result<()> {
     if guest_elf.is_empty() {
         return Err(MprdError::ZkError(
@@ -53,6 +69,14 @@ fn validate_embedded_methods(guest_elf: &'static [u8], image_id: [u8; 32]) -> Re
     if image_id == [0u8; 32] {
         return Err(MprdError::ZkError(
             "Risc0 image_id is all-zero (methods not embedded). Rebuild without RISC0_SKIP_BUILD=1 and ensure the Risc0 toolchain/guest target are installed".into(),
+        ));
+    }
+
+    let computed = risc0_zkvm::compute_image_id(guest_elf)
+        .map_err(|e| MprdError::ZkError(format!("cannot identify RISC Zero guest: {e}")))?;
+    if computed.as_bytes() != image_id {
+        return Err(MprdError::ZkError(
+            "guest bytes differ from the authorized image".into(),
         ));
     }
 
@@ -219,18 +243,23 @@ impl Risc0Attestor {
         let input = self.prepare_input(token, decision, state, candidates, verdict)?;
 
         // Build execution environment with input
-        let env = ExecutorEnv::builder()
-            .write(&input)
-            .map_err(|e| MprdError::ZkError(format!("Failed to write input: {}", e)))?
-            .build()
-            .map_err(|e| MprdError::ZkError(format!("Failed to build env: {}", e)))?;
+        let env = witness_env(&input)?;
 
         // Create prover and generate proof
         let prover = default_prover();
+        let started = std::time::Instant::now();
         let prove_info = prover
             .prove(env, self.guest_elf)
             .map_err(|e| MprdError::ZkError(format!("Proving failed: {}", e)))?;
 
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            segments = prove_info.stats.segments,
+            cycles = prove_info.stats.total_cycles,
+            user_cycles = prove_info.stats.user_cycles,
+            paging_cycles = prove_info.stats.paging_cycles,
+            "RISC Zero proof generated"
+        );
         let receipt = prove_info.receipt;
 
         // Serialize receipt for storage
@@ -299,7 +328,7 @@ impl Risc0Attestor {
         let mut metadata = HashMap::new();
         metadata.insert("zk_backend".into(), "risc0".into());
         metadata.insert("image_id".into(), hex::encode(self.image_id));
-        metadata.insert("version".into(), "1.2.0".into());
+        metadata.insert("version".into(), risc0_zkvm::VERSION.into());
         metadata.insert("receipt_size".into(), receipt_bytes.len().to_string());
         metadata.insert(
             "journal_version".into(),
@@ -358,17 +387,22 @@ impl Risc0Attestor {
         input.limits_bytes = limits_bytes.clone();
 
         // Build execution environment with input
-        let env = ExecutorEnv::builder()
-            .write(&input)
-            .map_err(|e| MprdError::ZkError(format!("Failed to write input: {}", e)))?
-            .build()
-            .map_err(|e| MprdError::ZkError(format!("Failed to build env: {}", e)))?;
+        let env = witness_env(&input)?;
 
         let prover = default_prover();
+        let started = std::time::Instant::now();
         let prove_info = prover
             .prove(env, self.guest_elf)
             .map_err(|e| MprdError::ZkError(format!("Proving failed: {}", e)))?;
 
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            segments = prove_info.stats.segments,
+            cycles = prove_info.stats.total_cycles,
+            user_cycles = prove_info.stats.user_cycles,
+            paging_cycles = prove_info.stats.paging_cycles,
+            "RISC Zero proof generated"
+        );
         let receipt = prove_info.receipt;
         let receipt_bytes = bincode::serialize(&receipt)
             .map_err(|e| MprdError::ZkError(format!("Failed to serialize receipt: {}", e)))?;
@@ -620,16 +654,21 @@ impl Risc0TauCompiledAttestor {
         validate_embedded_methods(self.guest_elf, self.image_id)?;
         let input = self.prepare_input(token, state, candidates)?;
 
-        let env = ExecutorEnv::builder()
-            .write(&input)
-            .map_err(|e| MprdError::ZkError(format!("Failed to write input: {}", e)))?
-            .build()
-            .map_err(|e| MprdError::ZkError(format!("Failed to build env: {}", e)))?;
+        let env = witness_env(&input)?;
 
         let prover = default_prover();
+        let started = std::time::Instant::now();
         let prove_info = prover
             .prove(env, self.guest_elf)
             .map_err(|e| MprdError::ZkError(format!("Proving failed: {}", e)))?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            segments = prove_info.stats.segments,
+            cycles = prove_info.stats.total_cycles,
+            user_cycles = prove_info.stats.user_cycles,
+            paging_cycles = prove_info.stats.paging_cycles,
+            "RISC Zero proof generated"
+        );
         let receipt = prove_info.receipt;
 
         let receipt_bytes = bincode::serialize(&receipt)
@@ -892,16 +931,41 @@ impl Risc0MpbAttestor {
         validate_embedded_methods(self.guest_elf, self.image_id)?;
         let input = self.prepare_input(token, state, candidates)?;
 
-        let env = ExecutorEnv::builder()
-            .write(&input)
-            .map_err(|e| MprdError::ZkError(format!("Failed to write input: {}", e)))?
+        // Segment size affects prover memory and receipt size, never the
+        // program or the journal. Allow bounded tuning on CPU-only hosts.
+        let mut builder = ExecutorEnv::builder();
+        // Bound the default prover working set on CPU-only installations.
+        let segment_log = match std::env::var_os("MPRD_MPB_SEGMENT_PO2") {
+            None => 18,
+            Some(raw) => raw
+                .to_str()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| (16..=20).contains(n))
+                .ok_or_else(|| {
+                    MprdError::ConfigError("MPRD_MPB_SEGMENT_PO2 must be 16..20".into())
+                })?,
+        };
+        builder.segment_limit_po2(segment_log);
+        let frame = mprd_risc0_shared::mpb_frame::encode(&input)
+            .ok_or_else(|| MprdError::InvalidInput("invalid MPB frame".into()))?;
+        let env = builder
+            .write_frame(&frame)
             .build()
             .map_err(|e| MprdError::ZkError(format!("Failed to build env: {}", e)))?;
 
         let prover = default_prover();
+        let started = std::time::Instant::now();
         let prove_info = prover
             .prove(env, self.guest_elf)
             .map_err(|e| MprdError::ZkError(format!("Proving failed: {}", e)))?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            segments = prove_info.stats.segments,
+            cycles = prove_info.stats.total_cycles,
+            user_cycles = prove_info.stats.user_cycles,
+            paging_cycles = prove_info.stats.paging_cycles,
+            "RISC Zero proof generated"
+        );
         let receipt = prove_info.receipt;
 
         let receipt_bytes = bincode::serialize(&receipt)

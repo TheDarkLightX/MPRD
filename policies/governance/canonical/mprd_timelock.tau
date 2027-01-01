@@ -8,43 +8,49 @@
 # ============================================================================
 
 # Inputs
-i_propose            : sbf = in file("inputs/propose.in").
-i_execute            : sbf = in file("inputs/execute.in").
-i_signatures_ok      : sbf = in file("inputs/signatures_ok.in").
+i_propose            : sbf := in file("inputs/propose.in").
+i_execute            : sbf := in file("inputs/execute.in").
+i_signatures_ok      : sbf := in file("inputs/signatures_ok.in").
 
 # State outputs
-o_pending            : sbf = out file("outputs/pending.out").
-o_waited_1           : sbf = out file("outputs/waited_1.out").
-o_waited_2           : sbf = out file("outputs/waited_2.out").
-o_ready              : sbf = out file("outputs/ready.out").
-o_executed           : sbf = out file("outputs/executed.out").
+o_pending            : sbf := out file("outputs/pending.out").
+o_waited_1           : sbf := out file("outputs/waited_1.out").
+o_waited_2           : sbf := out file("outputs/waited_2.out").
+o_ready              : sbf := out file("outputs/ready.out").
+o_executed           : sbf := out file("outputs/executed.out").
 
-defs
-r (
+# Echo each conditional input so Tau consumes a frame even when the guard is false.
+o_seen_execute : sbf := out file("outputs/seen_execute.out").
+o_seen_propose : sbf := out file("outputs/seen_propose.out").
+o_seen_signatures_ok : sbf := out file("outputs/seen_signatures_ok.out").
+
+always (
+    (o_seen_execute[0] = i_execute[0]) &&
+    (o_seen_propose[0] = i_propose[0]) &&
+    (o_seen_signatures_ok[0] = i_signatures_ok[0]) &&
+    (o_seen_execute[t] = i_execute[t]) &&
+    (o_seen_propose[t] = i_propose[t]) &&
+    (o_seen_signatures_ok[t] = i_signatures_ok[t]) &&
     # Initialize
-    (o_pending[0] = 0) &&
+    (o_pending[0] = i_propose[0] & i_signatures_ok[0]) &&
+    (o_ready[0] = 0) &&
+    (o_executed[0] = 0) &&
     (o_waited_1[0] = 0) &&
     (o_waited_2[0] = 0) &&
-    
-    # Pending: set by propose, cleared by execute
+
+    # Each authorized proposal starts a fresh delay, including replacement.
     (o_pending[t] = (i_propose[t] & i_signatures_ok[t]) | (o_pending[t-1] & o_executed[t-1]')) &&
-    
+
     # Delay chain (2-step delay)
-    (o_waited_1[t] = o_pending[t-1]) &&
-    (o_waited_2[t] = o_waited_1[t-1]) &&
-    
+    (o_waited_1[t] = o_pending[t-1] & o_executed[t-1]' & (i_propose[t] & i_signatures_ok[t])') &&
+    (o_waited_2[t] = o_waited_1[t-1] & o_waited_1[t]) &&
+
     # Ready after delay
     (o_ready[t] = o_waited_2[t]) &&
-    
+
     # Execute when ready and authorized
     (o_executed[t] = o_pending[t] & o_ready[t] & i_execute[t] & i_signatures_ok[t])
-)
-n
-n
-n
-n
-n
-q
+).
 
 # ============================================================================
 # Timeline:

@@ -2,13 +2,13 @@
 
 This document explains how to use Risc0 ZK proofs in MPRD production deployments.
 
-MPRD currently includes two Risc0 guests:
+MPRD includes three RISC Zero 3.2.0 guests. The [qualification guide](../methods/README.md) specifies how to reproduce their image IDs, generate new receipts, and verify a signed decision.
 
 - `MPRD_GUEST_*`: transitional “host-trusted” guest (does not re-evaluate policy in-guest)
 - `MPRD_MPB_GUEST_*`: mpb-v1 guest (executes MPB + selection in-guest)
 - `MPRD_TAU_COMPILED_GUEST_*`: tau_compiled_v1 guest (executes compiled Tau circuit + selection in-guest)
 
-Both guests commit a fail-closed, versioned journal (`mprd-risc0-shared`) that binds:
+All three guests commit a fail-closed, versioned journal (`mprd-risc0-shared`) that binds:
 - exec kind/version IDs
 - encoding IDs
 - nonce/anti-replay binding
@@ -162,91 +162,11 @@ If your registry checkpoint key and manifest key differ, use:
 - `crates/mprd-zk/src/lib.rs`: `create_production_verifier_from_signed_registry_state_with_manifest_key()`
 - `mprd verify`: `--manifest-key-hex`
 
-## Architecture
+## Build and generate receipts
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        MPRD Pipeline                            │
-├─────────────────────────────────────────────────────────────────┤
-│  ┌───────────┐   ┌───────────┐   ┌───────────┐   ┌───────────┐ │
-│  │ Proposer  │──>│  Policy   │──>│ Selector  │──>│ Attestor  │ │
-│  │  (Model)  │   │  Engine   │   │           │   │ (Risc0)   │ │
-│  └───────────┘   └───────────┘   └───────────┘   └─────┬─────┘ │
-│                                                         │       │
-│                                                         ▼       │
-│  ┌───────────┐   ┌───────────┐   ┌───────────────────────────┐ │
-│  │ Executor  │<──│ Verifier  │<──│ Receipt (ZK Proof)        │ │
-│  │           │   │ (Risc0)   │   │ • policy_hash             │ │
-│  └───────────┘   └───────────┘   │ • state_hash              │ │
-│                                   │ • action_hash             │ │
-│                                   │ • encoding IDs             │ │
-│                                   │ • exec kind/version IDs    │ │
-│                                   │ • nonce + limits hash       │ │
-│                                   │ • selector_contract: ✓      │ │
-│                                   └───────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
-```
+Install the pinned toolchain and run [the qualification suite](../methods/README.md) before switching any verifier. Versions before 3.2.0 require receipt regeneration. Preserve the original inputs and effect history during migration. The guest image ID and the file SHA-256 serve different purposes. Use the image ID in the signed manifest.
 
-## Setup
-
-### 1. Install Risc0 Toolchain
-
-```bash
-# Install cargo-risczero
-cargo install cargo-risczero
-
-# Install the RISC-V toolchain
-cargo risczero install
-
-# Verify installation
-cargo risczero --version
-```
-
-### 2. Build the Guest Program
-
-```bash
-cd crates/mprd-risc0-methods
-cargo build --release
-```
-
-This generates:
-- `MPRD_GUEST_ELF` / `MPRD_GUEST_ID`: transitional host-trusted guest
-- `MPRD_MPB_GUEST_ELF` / `MPRD_MPB_GUEST_ID`: MPB-in-guest program
-
-### 3. Add ZK Dependencies in mprd-zk
-
-```toml
-# In your Cargo.toml
-[dependencies]
-mprd-zk = { path = "../mprd-zk" }
-mprd-risc0-methods = { path = "../mprd-risc0-methods" }
-```
-
-## Usage
-
-### Generating Proofs
-
-```rust
-use mprd_risc0_methods::{MPRD_GUEST_ELF, MPRD_GUEST_ID};
-use mprd_zk::create_risc0_attestor;
-
-// Create the attestor
-// Convert Risc0 digest ([u32; 8]) -> [u8; 32] for verifier/attestor configuration.
-let mut image_id = [0u8; 32];
-for (i, word) in MPRD_GUEST_ID.iter().enumerate() {
-    image_id[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-}
-let attestor = create_risc0_attestor(MPRD_GUEST_ELF, image_id);
-
-// Generate a ZK proof
-// Note: you must pass the RuleVerdict for the chosen action so the guest can
-// validate the selector contract (Allowed = true).
-let proof = attestor.attest_with_verdict(&token, &decision, &state, &candidates, &verdict)?;
-
-// The proof contains:
-// - risc0_receipt: Serialized zkVM receipt (~100KB-1MB)
-// - attestation_metadata: {"zk_backend": "risc0", "image_id": "..."}
-```
+Use [signed offers](SIGNED_OFFERS.md) for the MPB server. Model requests supply labels. The signed snapshot supplies the score and action bytes. The release check uses a real receipt and an isolated file sink with ephemeral keys. The membership-only guest cannot establish policy compliance.
 
 ### Verifying Proofs
 
@@ -328,83 +248,17 @@ The ZK proof cryptographically attests to:
    The guest commits `decision_commitment` binding the full public transcript in `GuestJournalV3`
    (including `journal_version`, IDs, commitments, `policy_epoch`, `registry_root`, `state_source_id/state_epoch/state_attestation_hash`, `nonce_or_tx_hash`, and `limits_hash`).
 
-## Security Properties
+## Assurance boundary
 
-### Trustlessness
-- Third parties can verify proofs without trusting the operator
-- The operator cannot forge proofs for actions that violate the policy
+Verification establishes a guest statement under the verifier's approved image ID and the public journal commitments. The verifier still needs current, correctly scoped policy and state trust anchors. An authorized source mapping alone cannot establish that arbitrary Tau source was compiled correctly. An independently retrievable signed decision token is needed to attribute a decision to a signer.
 
-### Code Binding
-- The image ID cryptographically binds the guest program
-- Any modification to the guest changes the image ID
-- Verifiers reject proofs from unauthorized guest programs
+The signed server checks the registry and signed snapshot again before the guarded sink. This detects intervening checkpoint changes at the observation point. Atomic coordination with a remote authority or a remote effect requires its own protocol. See [remaining release obligations](RC1_BLOCKERS.md).
 
-### Non-Repudiation
-- The receipt is a permanent record of the decision
-- The operator cannot later deny they made the decision
+## Performance and diagnosis
 
-## Performance
+The qualification log separates fresh proof time from compilation and the total handler test. Compare segment counts and padded cycles for the same input and hardware. For a deployment budget, set MPRD_MAX_FRESH_PROOF_MS when running tools/qualify-risc0.sh. The fixture cannot establish a production tail latency across an unknown workload.
 
-| Operation | Time (approx) | Size |
-|-----------|---------------|------|
-| Proof Generation | 10-60 seconds | - |
-| Receipt Size | - | 100KB-1MB |
-| Verification | 10-100 ms | - |
-
-### Optimization Tips
-
-1. **Parallel Proving**: Use multiple cores
-   ```rust
-   // Risc0 automatically uses available cores
-   ```
-
-2. **Proof Caching**: Cache receipts for repeated decisions
-
-3. **Batching**: Prove multiple decisions in one receipt (future)
-
-## Development Mode
-
-For faster iteration during development you can:
-
-- Run **Mode A (LocalTrusted)** without ZK proof generation, relying only on
-  signatures and anti-replay for internal systems.
-- Use **Mode B-Lite (MPB)** to get computational proofs via the custom MPB
-  bytecode VM. These are faster than full ZK but are *not* cryptographic in
-  the same way as Risc0. Treat them as strong internal checks, not as a full
-  trustless guarantee.
-
-In all cases, the Risc0-based path described above remains the canonical
-cryptographic option for public, adversarial, or high-assurance deployments.
-
-## Deployment Modes
-
-### Mode A: Local (No ZK)
-- Fast execution without proofs
-- Trust the operator
-- Good for internal systems
-
-### Mode B: Trustless (Real ZK)
-- Every decision generates a proof
-- Third parties can verify
-- Required for public deployments
-
-### Mode C: Private (ZK + Encryption)
-- Proofs without revealing inputs
-- Uses commitment schemes
-- Maximum privacy
-
-## Troubleshooting
-
-### "Proving failed: ..."
-- Ensure Risc0 toolchain is installed
-- Check that guest program compiles
-- Verify input serialization
-
-### "Receipt verification failed: ..."
-- Image ID mismatch (guest was recompiled?)
-- Corrupted receipt data
-- Wrong verifier image ID
-
-### "Failed to decode journal: ..."
-- Guest/host output type mismatch
-- Serialization format changed
+- For a missing guest, verify RISC0_HOME and RISC0_SERVER_PATH, unset RISC0_SKIP_BUILD and use the pinned compiler.
+- For an image mismatch, compare the locked dependencies, compiler flags, file digests and the signed registry manifest. Stop rollout on unexplained drift.
+- For a receipt or journal error, check the prover and verifier versions, the image ID, journal version and the canonical input protocol.
+- For a delivery with an uncertain result, reconcile the existing effect journal with the receiver before taking another action.
