@@ -79,7 +79,21 @@ jobs:
       - name: Test (gate)
         run: cargo test --workspace --all-targets
 
+  installer:
+    name: Installer consent and notices
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check_installer.py
+      - name: Report unavailable native qualification
+        if: vars.MPRD_TAU_ACCEPTED_LICENSE_SHA256 == ''
+        run: |
+          echo "::warning::Tau license agreement is not configured. Native Tau qualification is outstanding."
+          echo "The native Tau checks did not run. This build is ineligible for release." >> "$GITHUB_STEP_SUMMARY"
+
   native-tau:
+    # Only an authorized repository operator can supply prior agreement to IDNI's terms.
+    if: vars.MPRD_TAU_ACCEPTED_LICENSE_SHA256 != ''
     name: Native Tau contracts and local execution
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -96,6 +110,8 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Install locally and replay contracts
+        env:
+          MPRD_TAU_ACCEPTED_LICENSE_SHA256: ${{ vars.MPRD_TAU_ACCEPTED_LICENSE_SHA256 }}
         run: |
           set -euo pipefail
           export MPRD_PREFIX="$RUNNER_TEMP/mprd"

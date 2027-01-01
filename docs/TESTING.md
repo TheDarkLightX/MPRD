@@ -13,6 +13,10 @@ Related docs:
 
 ## Local integration and proof checks
 
+`python3 tools/check_installer.py` runs offline. It checks cancellation, notices and launcher behavior without fetching a runtime. Native Tau tests require a [separately licensed installation](SDK_QUICKSTART.md#install). After reviewing and accepting the terms for the intended CI use, an authorized operator can configure the GitHub Actions repository variable `MPRD_TAU_ACCEPTED_LICENSE_SHA256` with the reviewed digest. Never prefill it in a workflow or copy agreement from another organization. Remove it if authorization ends.
+
+The CI summary reports a missing agreement and the native job is marked skipped. A skipped native job leaves qualification open. Require a successful **Native Tau contracts and local execution** job on the exact release revision before publishing a release. The standard workspace and receipt checks alone do not establish that result.
+
 ```bash
 export RISC0_SKIP_BUILD=1
 bash tools/install-local.sh

@@ -6,7 +6,7 @@ An AI model can rank actions. An operator controls what those actions mean, whic
 
 ## Try a release review
 
-Run these commands from the repository root with Bash and rustup. The installer checks an official Tau 0.8.6 archive, builds the local command and tests a preview. No administrator privileges or remote service are required.
+Run these commands from the repository root with Bash and rustup. The installer displays the [separate Tau 0.8.6 license](https://github.com/IDNI/tau-lang/blob/v0.8.6/LICENSE.md) for your agreement before fetching the official runtime. It checks the archive, builds the local command and tests a preview. You can supply an existing licensed executable with `TAU_BIN`. No administrator privileges or remote service are required.
 
 ```bash
 bash tools/install-local.sh
@@ -150,6 +150,8 @@ You can trigger an immediate prune via `POST /api/settings/prune`.
 
 ## License
 
-See LICENSE file for details.
+MPRD is available under the [MIT License](LICENSE). Keep the copyright and permission notice with copies or substantial portions.
 
-**Note:** This repository does not include IDNI/Tau licensed code. The `external/` directory is gitignored and must be populated separately with appropriate licenses.
+The local policy examples execute an external Tau Language Framework. IDNI AG [licenses Tau separately](https://github.com/IDNI/tau-lang/blob/v0.8.6/LICENSE.md). Its terms cover specified Tau Net uses, education, research, noncommercial use and a 30-day internal evaluation. Review the restrictions on commercial use and redistribution. Contact IDNI AG for uses outside the grant. The repository contains no Tau runtime. Keep it out of redistributed MPRD packages.
+
+See the [installation and automation instructions](docs/SDK_QUICKSTART.md#install) for license review, existing installations and offline use.

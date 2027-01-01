@@ -4,7 +4,7 @@ An operator has approved a review and a preview. A model ranks publishing first.
 
 ## Install
 
-From the repository root, run the installer with Bash. A source build needs rustup, the repository's Rust 1.87 toolchain, a C toolchain and the usual Cargo build dependencies. The installer downloads the official Tau 0.8.6 package and verifies its SHA-256 before unpacking it. Linux uses curl and dpkg-deb. macOS uses curl, unzip and shasum. Tau's own license and runtime requirements apply.
+From the repository root, run the installer with Bash. A source build needs rustup, the repository's Rust 1.100.1 toolchain, a C toolchain and the usual Cargo build dependencies. The installer displays the pinned [IDNI license](https://github.com/IDNI/tau-lang/blob/v0.8.6/LICENSE.md) and waits for explicit agreement before downloading the official Tau 0.8.6 package. It verifies the package SHA-256 before unpacking and checks the installed license before running Tau. Linux uses curl and dpkg-deb. macOS uses curl, unzip and shasum. Tau's own license and runtime requirements apply.
 
 ```bash
 bash tools/install-local.sh
@@ -12,7 +12,13 @@ mprd="$HOME/.local/bin/mprd-local"
 "$mprd" run --help
 ```
 
-The installer uses a private build directory and runs a real preview before replacing its own launcher. It leaves the system PATH, existing mprd command and system Tau installation alone. A reinstall retains the earlier build. Use MPRD_PREFIX to install elsewhere. Set TAU_BIN to the absolute path of an existing trusted Tau 0.8.6 binary, or MPRD_TAU_ARCHIVE to a local copy of the matching official package. The launcher supports local runs and two offline policy checks. It builds without RISC Zero guest images.
+MPRD uses the [MIT license](../LICENSE). Running Tau is separately subject to IDNI AG’s terms. Review them for your intended use, including the restrictions on redistribution. The local install retains the package notices. Run `mprd-local --license` to view MPRD’s license and the Tau license link.
+
+- For an existing licensed installation, set `TAU_BIN` to its executable. This path does not fetch or install Tau.
+- For an offline install, set `MPRD_TAU_ARCHIVE` to the matching official package and `MPRD_TAU_LICENSE_FILE` to a local copy of its unmodified LICENSE.md.
+- Unattended installation requires prior agreement by an authorized person. After reviewing and agreeing to the exact terms, set `MPRD_TAU_ACCEPTED_LICENSE_SHA256` to the SHA-256 of the reviewed file. For 0.8.6 the digest is `2b7f7abfabd69a5214781d4b1327f0c559d1d2dabfe579b84afde2a4132c4632`. Do not derive approval automatically from a download. A missing or different value stops an unattended install.
+
+The installer uses a private build directory and runs a real preview before replacing its own launcher. It leaves the system PATH, existing mprd command and system Tau installation alone. A reinstall retains the earlier build. Use MPRD_PREFIX to install elsewhere. The launcher supports local runs and two offline policy checks. It builds without RISC Zero guest images.
 
 ## Check a policy
 
