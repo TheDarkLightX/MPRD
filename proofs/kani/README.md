@@ -5,6 +5,7 @@ Run from the repository root using Kani 0.69.0 with its matching Rust toolchain.
 ```sh
 python3 proofs/kani/check_machines.py
 python3 proofs/kani/check_signed.py
+python3 proofs/kani/check_approvals.py
 RUSTFLAGS=--edition=2021 kani --output-format terse --jobs 1 proofs/kani/mpb.rs
 ```
 
@@ -19,3 +20,7 @@ The MPB harness includes the actual VM source. It checks all stack depths, regis
 The signed harness extracts the current Rust bodies for preclaim, replay witness construction and finalization, packet enrichment, and the boxed ready executor. The model supplies the token, validator interface, clock, capacity, file operations and sink. It adds a lifetime to the tracker to share the modeled directory between attempts. Diagnostic formatting is excluded. A grant must be durable before the sink sees a packet, all required checks must have passed, and replay clearance must be carried in that packet. Two attempts with fresh action values, independently arbitrary outcomes and a shared key must produce at most one invocation. A successful first claim followed by a failed send still spends the slot.
 
 The model assumes serialized exclusive creation, a stable key, and a file that survives a successful sync. It cannot establish those properties for a deployment or prove what a receiver does. See the [storage contract](../../docs/SIGNED_OFFERS.md). The Lean [trace model](../lean/MPRD_ProofExecution.lean) covers arbitrary finite sequences under these assumptions. The Rust tests race twelve workers and exercise process exit before acknowledgement.
+
+## Governed offers
+
+The approval harness extracts the production Rust gate constructor, witness reconciliation and token comparison. It checks authorization in both directions for every role combination, rejection of unequal witnesses, preservation of admitted fields and exact equality of the selected policy, registry, state, action and replay slot. Diagnostic strings, paths and the gate stored outside the comparison are abstracted. These checks assume the inputs reflect authenticated documents. They exclude parsing, signature verification, I/O, proving and receiver behavior. The signed HTTP qualification test exercises those interfaces with temporary keys.

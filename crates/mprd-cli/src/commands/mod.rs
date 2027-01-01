@@ -58,8 +58,26 @@ pub struct MprdConfigFile {
     /// Token signing key (hex).
     pub token_signing_key_hex: Option<String>,
 
+    /// Optional operator profile for a signed, governed offer.
+    pub signed_governance: Option<SignedGovernance>,
+
     /// Policy artifacts directory.
     pub policy_artifacts_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedGovernance {
+    pub owner: String,
+    pub node: String,
+    pub policy_hash_hex: String,
+    pub policy_epoch: u64,
+    pub state_epoch: u64,
+    pub update_kind: String,
+    pub offer_label: String,
+    pub app_key_hex: String,
+    pub safety_key_hex: String,
+    pub approvals_path: PathBuf,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,6 +140,7 @@ impl Default for MprdConfigFile {
             state_snapshot_path: None,
             state_verifying_key_hex: None,
             token_signing_key_hex: None,
+            signed_governance: None,
             policy_artifacts_dir: None,
         }
     }

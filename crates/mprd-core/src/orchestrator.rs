@@ -80,6 +80,15 @@ pub trait DecisionAuditRecorder {
 /// Optional hook for rebuilding the live execute-ready packet from a more concrete authority
 /// surface right before execution.
 pub trait ExecutionReadyBridge {
+    /// Additional admission from this trusted bridge, scoped to the selected token.
+    /// The same bridge must check the concrete authorization again before execution.
+    fn admitted_governance(
+        &self,
+        _token: &crate::DecisionToken,
+    ) -> Result<Option<crate::GovernanceAdmissionWitnessV1>> {
+        Ok(None)
+    }
+
     /// Given a locally verified bundle plus the observed state and admitted governance witness,
     /// return the exact `ExecutionReadyBundle` the executor should consume.
     fn prepare_execution_ready<'a>(
@@ -334,8 +343,14 @@ where
     debug!(nonce = %hex::encode(&token.nonce_or_tx_hash.0[..8]), "Token created");
 
     // 6. Attest with ZK
-    let attest_ready = crate::prepare_attestation_ready(&token, &decision, &state)
-        .inspect_err(|e| record_stage_failure(inputs.metrics, "attest_input", e))?;
+    let admitted = ready_bridge
+        .map(|bridge| bridge.admitted_governance(&token))
+        .transpose()
+        .inspect_err(|e| record_stage_failure(inputs.metrics, "governance", e))?
+        .flatten();
+    let attest_ready =
+        crate::prepare_attestation_with_admission(&token, &decision, &state, admitted)
+            .inspect_err(|e| record_stage_failure(inputs.metrics, "attest_input", e))?;
     debug!("Generating attestation");
     let proof: ProofBundle = if let Some(m) = inputs.metrics {
         metrics::timed_attest(m, || {

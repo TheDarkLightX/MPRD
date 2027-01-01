@@ -195,6 +195,18 @@ fn check_ipfs(config: &MprdConfigFile) -> CheckResult {
 }
 
 fn check_risc0(config: &MprdConfigFile) -> CheckResult {
+    if matches!(
+        config.mode.trim().to_ascii_lowercase().as_str(),
+        "trustless" | "private"
+    ) {
+        return match super::serve::signed_image(config) {
+            Ok(id) => CheckResult::Pass { message: format!("Signed MPB image {}", hex::encode(id)) },
+            Err(err) => CheckResult::Fail {
+                message: format!("Signed MPB image check failed. {err}"),
+                suggestion: "Check the signed snapshot, registry, manifest, embedded guest and optional image pin".into(),
+            },
+        };
+    }
     match &config.risc0_image_id {
         Some(id) if id.chars().all(|c| c == '0') => CheckResult::Warn {
             message: "Placeholder image ID (all zeros)".into(),
@@ -205,8 +217,8 @@ fn check_risc0(config: &MprdConfigFile) -> CheckResult {
                 message: format!("Image ID: {}...", &id[..16]),
             }
         }
-        Some(id) => CheckResult::Fail {
-            message: format!("Invalid image ID format: {}...", &id[..id.len().min(16)]),
+        Some(_) => CheckResult::Fail {
+            message: "Invalid image ID format".into(),
             suggestion: "Image ID must be 64 hex characters".into(),
         },
         None => CheckResult::Fail {

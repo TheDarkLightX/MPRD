@@ -92,6 +92,107 @@ pub(super) fn recheck_inputs(
     Ok(())
 }
 
+pub(super) fn signed_offer(
+    state: &mprd_core::StateSnapshot,
+    label: &str,
+) -> Result<CandidateAction> {
+    if label.is_empty()
+        || label.len() > MAX_KEY_BYTES_V1 - OFFER.len()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(invalid("expected unique ASCII offer labels"));
+    }
+    let Some(Value::Bytes(bytes)) = state.fields.get(&format!("{OFFER}{label}")) else {
+        return Err(invalid("unknown signed offer"));
+    };
+    let (action_type, params, score) = decode_candidate_preimage_v1(bytes)?;
+    let mut c = CandidateAction {
+        action_type,
+        params,
+        score: Score(score),
+        candidate_hash: Hash32([0; 32]),
+    };
+    validate_candidate_action_v1(&c)?;
+    validate_action_schema_v1(&c.action_type, &c.params)?;
+    if candidate_hash_preimage(&c) != *bytes {
+        return Err(invalid("noncanonical signed offer"));
+    }
+    c.candidate_hash = hash_candidate(&c);
+    Ok(c)
+}
+
+pub(super) fn replay_slot(state: &mprd_core::StateSnapshot) -> Hash32 {
+    // Keep retries and reorderings in a single replay slot for this signed state.
+    let mut slot = state.state_hash.0.to_vec();
+    slot.extend_from_slice(&state.state_ref.state_epoch.to_le_bytes());
+    sha256_domain(b"MPRD_SIGNED_OFFERS_V1", &slot)
+}
+
+pub(super) fn policy_pin(state: &mprd_core::StateSnapshot) -> Result<Hash32> {
+    let Some(Value::Bytes(pin)) = state.fields.get(POLICY) else {
+        return Err(invalid("signed snapshot lacks mprd_policy_v1"));
+    };
+    Ok(Hash32(
+        pin.as_slice()
+            .try_into()
+            .map_err(|_| invalid("expected a 32-byte policy pin"))?,
+    ))
+}
+
+pub(super) fn registered_image(
+    config: &super::super::MprdConfigFile,
+    registry: &mprd_zk::registry_state::RegistryStateV1,
+    policy: &Hash32,
+) -> Result<[u8; 32]> {
+    let entry = registry
+        .authorized_policy(policy)
+        .ok_or_else(|| invalid("signed policy is unregistered"))?;
+    if entry.policy_exec_kind_id != mprd_risc0_shared::policy_exec_kind_mpb_id_v1()
+        || entry.policy_exec_version_id != mprd_risc0_shared::policy_exec_version_id_v1()
+        || entry.policy_source_kind_id.is_none()
+        || entry.policy_source_hash.is_none()
+    {
+        return Err(invalid(
+            "expected a registered MPB policy with source mapping",
+        ));
+    }
+    let image = registry
+        .image_id_for_policy(policy)
+        .ok_or_else(|| invalid("registered MPB policy has no image"))?;
+    if let Some(pin) = config
+        .risc0_image_id
+        .as_deref()
+        .filter(|s| !super::is_placeholder_hex64(s))
+    {
+        if super::parse_hash32(pin)
+            .map_err(|_| invalid("invalid configured guest pin"))?
+            .0
+            != image
+        {
+            return Err(invalid(
+                "configured guest pin differs from signed MPB image",
+            ));
+        }
+    }
+    Ok(image)
+}
+
+pub(super) fn checked_image(
+    config: &super::super::MprdConfigFile,
+    registry: &mprd_zk::registry_state::RegistryStateV1,
+    policy: &Hash32,
+) -> Result<[u8; 32]> {
+    let authorized = registered_image(config, registry, policy)?;
+    if authorized != embedded_image()? {
+        return Err(invalid(
+            "signed manifest differs from the embedded MPB guest",
+        ));
+    }
+    Ok(authorized)
+}
+
 pub(super) fn prepare(
     state_provider: &SignedSnapshotStateProvider,
     labels: &[String],
@@ -103,14 +204,7 @@ pub(super) fn prepare(
         ));
     }
     let state = state_provider.snapshot()?;
-    let Some(Value::Bytes(pin)) = state.fields.get(POLICY) else {
-        return Err(invalid("signed snapshot lacks mprd_policy_v1"));
-    };
-    let policy = Hash32(
-        pin.as_slice()
-            .try_into()
-            .map_err(|_| invalid("expected a 32-byte policy pin"))?,
-    );
+    let policy = policy_pin(&state)?;
     let artifact = policies
         .get(&policy)
         .ok_or(MprdError::PolicyNotFound { hash: policy })?;
@@ -127,31 +221,10 @@ pub(super) fn prepare(
     let mut seen = HashSet::new();
     let mut candidates = Vec::with_capacity(labels.len());
     for label in labels {
-        if label.is_empty()
-            || label.len() > MAX_KEY_BYTES_V1 - OFFER.len()
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            || !seen.insert(label)
-        {
+        if !seen.insert(label) {
             return Err(invalid("expected unique ASCII offer labels"));
         }
-        let Some(Value::Bytes(bytes)) = state.fields.get(&format!("{OFFER}{label}")) else {
-            return Err(invalid("unknown signed offer"));
-        };
-        let (action_type, params, score) = decode_candidate_preimage_v1(bytes)?;
-        let mut c = CandidateAction {
-            action_type,
-            params,
-            score: Score(score),
-            candidate_hash: Hash32([0; 32]),
-        };
-        validate_candidate_action_v1(&c)?;
-        validate_action_schema_v1(&c.action_type, &c.params)?;
-        if candidate_hash_preimage(&c) != *bytes {
-            return Err(invalid("noncanonical signed offer"));
-        }
-        c.candidate_hash = hash_candidate(&c);
+        let c = signed_offer(&state, label)?;
         // The guest's v1 register mapping can default missing fields to zero.
         // Refuse incomplete host inputs before any token is minted.
         for (name, _) in &compiled.variables {
@@ -168,10 +241,7 @@ pub(super) fn prepare(
     }
     let mut engine = MpbPolicyEngine::new().with_fuel_limit(mprd_risc0_shared::MPB_FUEL_LIMIT_V1);
     engine.register(compiled);
-    // Keep retries and reorderings in a single replay slot for this signed state.
-    let mut slot = state.state_hash.0.to_vec();
-    slot.extend_from_slice(&state.state_ref.state_epoch.to_le_bytes());
-    let nonce = sha256_domain(b"MPRD_SIGNED_OFFERS_V1", &slot);
+    let nonce = replay_slot(&state);
     Ok(Plan {
         proposer: SimpleProposer::new(candidates),
         engine,
@@ -338,8 +408,15 @@ mod tests {
         exercise_signed_sink(Sink::Uncertain).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires real embedded MPB guest and local r0vm"]
+    async fn live_signed_mpb_governed_delivery() {
+        exercise_signed_sink(Sink::Governed).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Sink {
+        Governed,
         File,
         Loopback,
         Uncertain,
@@ -369,7 +446,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = test_state(&tmp);
         let mut config = valid_trustless_serve_config(&tmp);
-        let (signer, signed, policies) = fixture();
+        let (signer, mut signed, policies) = fixture();
+        let kind_name = "agent_capability_expand";
+        if sink == Sink::Governed {
+            signed
+                .fields
+                .insert("mprd_governance_v1".into(), Value::String(kind_name.into()));
+            signed =
+                SignedStateSnapshotV1::sign(&signer, 41, signed.fields, HashMap::new()).unwrap();
+        }
         let (&policy_hash, mpb) = policies.iter().next().unwrap();
         let bindings: Vec<_> = mpb
             .variables
@@ -460,6 +545,65 @@ mod tests {
             config.execution.audit_file = Some(root.clone());
             None
         };
+        if sink == Sink::Governed {
+            use super::super::governance;
+            let app_key = TokenSigningKey::generate();
+            let safety_key = TokenSigningKey::generate();
+            let approvals_path = tmp.path().join("approvals.json");
+            let state = signed.to_state_snapshot(&signer.verifying_key()).unwrap();
+            assert!(governance::authorize(&config, &registry, &state).is_err());
+            config.signed_governance = Some(crate::commands::SignedGovernance {
+                owner: "editorial".into(),
+                node: "review".into(),
+                policy_hash_hex: hex::encode(policy_hash.0),
+                policy_epoch: 1,
+                state_epoch: 41,
+                update_kind: kind_name.into(),
+                offer_label: "first".into(),
+                app_key_hex: hex::encode(app_key.verifying_key().to_bytes()),
+                safety_key_hex: hex::encode(safety_key.verifying_key().to_bytes()),
+                approvals_path: approvals_path.clone(),
+            });
+            let subject = governance::subject(&config, &registry, &state).unwrap();
+            let mut approvals = serde_json::json!({
+                "app_signature_hex": hex::encode(app_key.sign_bytes(&subject.message("app").unwrap()))
+            });
+            fs::write(&approvals_path, approvals.to_string()).unwrap();
+            assert!(governance::authorize(&config, &registry, &state).is_err());
+            approvals["safety_signature_hex"] =
+                hex::encode(safety_key.sign_bytes(&subject.message("safety").unwrap())).into();
+            fs::write(&approvals_path, approvals.to_string()).unwrap();
+            let admitted = governance::authorize(&config, &registry, &state)
+                .unwrap()
+                .unwrap();
+            let mut changed = config.clone();
+            changed.execution.http_url = Some("https://example.org".into());
+            assert!(governance::authorize(&changed, &registry, &state).is_err());
+            let mut changed = config.clone();
+            changed.signed_governance.as_mut().unwrap().safety_key_hex =
+                hex::encode(app_key.verifying_key().to_bytes());
+            assert!(governance::subject(&changed, &registry, &state).is_err());
+            let new_registry =
+                SignedRegistryStateV1::sign(&key, 3, registry.state.clone()).unwrap();
+            assert!(governance::authorize(&config, &new_registry, &state).is_err());
+            let token = mprd_core::DecisionToken {
+                policy_hash,
+                policy_ref: mprd_core::PolicyRef {
+                    policy_epoch: 1,
+                    registry_root: registry.state.registry_root,
+                },
+                state_hash: state.state_hash,
+                state_ref: state.state_ref.clone(),
+                chosen_action_hash: super::signed_offer(&state, "first").unwrap().candidate_hash,
+                nonce_or_tx_hash: super::replay_slot(&state),
+                timestamp_ms: 0,
+                signature: vec![],
+            };
+            admitted.recheck(&token).unwrap();
+            fs::write(&approvals_path, "{}").unwrap();
+            assert!(admitted.recheck(&token).is_err());
+            fs::write(&approvals_path, approvals.to_string()).unwrap();
+        }
         // The real CLI runs startup validation before starting its runtime.
         // A blocking HTTP client must be constructed outside async contexts.
         app.config = tokio::task::spawn_blocking(move || {
@@ -468,6 +612,12 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(super::super::signed_image(&app.config).unwrap(), image_id);
+        let mut pinned = app.config.clone();
+        pinned.risc0_image_id = Some(hex::encode(image_id));
+        assert_eq!(super::super::signed_image(&pinned).unwrap(), image_id);
+        pinned.risc0_image_id = Some("11".repeat(32));
+        assert!(super::super::signed_image(&pinned).is_err());
         let request = |names: &[&str]| {
             Json(RunRequest {
                 proposals: Some(names.iter().map(|x| x.to_string()).collect()),
@@ -485,6 +635,17 @@ mod tests {
         let dir = root.join(hex::encode(policy_hash.0));
         assert!(!dir.exists());
         let store = app.store.clone();
+        if sink == Sink::Governed {
+            let alternate = run_handler(State(app.clone()), request(&["second", "first"]))
+                .await
+                .0;
+            assert!(!alternate.success && alternate.message.unwrap().contains("approved offer"));
+            assert!(store
+                .list_summaries(std::time::Duration::ZERO)
+                .unwrap()
+                .is_empty());
+            assert!(!dir.exists() && received.try_recv().is_err());
+        }
         let got = run_handler(
             State(app.clone()),
             request(&["denied", "first", "lower", "second"]),
@@ -519,6 +680,32 @@ mod tests {
             let execution = record.execution.as_ref().unwrap();
             assert!(execution.success && execution.message.is_none());
             assert_eq!(execution.executor, app.config.execution.executor_type);
+        }
+        let archived = store
+            .decision_dir(&records[0].id)
+            .join("signed_governance_v1.json");
+        if sink == Sink::Governed {
+            let file = fs::read(&archived).unwrap();
+            let evidence: serde_json::Value = serde_json::from_slice(&file).unwrap();
+            let state = signed.to_state_snapshot(&signer.verifying_key()).unwrap();
+            let subject =
+                super::super::governance::subject(&app.config, &registry, &state).unwrap();
+            for role in ["app", "safety"] {
+                assert_eq!(
+                    evidence[format!("{role}_message_hex")],
+                    hex::encode(subject.message(role).unwrap())
+                );
+                assert_eq!(
+                    evidence["signatures"][format!("{role}_signature_hex")]
+                        .as_str()
+                        .unwrap()
+                        .len(),
+                    128
+                );
+            }
+            assert!(!String::from_utf8(file).unwrap().contains("http://"));
+        } else {
+            assert!(!archived.exists());
         }
         let proof = &record.proof;
         assert!(proof.execution_binding_vector_hash.is_some());
@@ -580,6 +767,16 @@ mod tests {
                     format!("{key}.committed.json")
                 }
             );
+            if sink == Sink::Governed {
+                assert_eq!(body["governance_update_kind"], kind_name);
+                for name in [
+                    "governance_profile_app_ok",
+                    "governance_profile_safety_ok",
+                    "governance_link_ok",
+                ] {
+                    assert_eq!(body[name], true, "{name}");
+                }
+            }
             assert_eq!(body["idempotency_key_v1"], key);
             assert_eq!(body["action_preimage_hex"], hex::encode(first));
             assert_eq!(body["action_hash"], entry["action_hash"]);

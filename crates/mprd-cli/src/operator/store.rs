@@ -947,7 +947,7 @@ impl OperatorStore {
         Ok(lock)
     }
 
-    pub fn begin_signed_delivery(&self, id: &str) -> anyhow::Result<()> {
+    pub fn begin_signed_delivery(&self, id: &str, approvals: Option<&[u8]>) -> anyhow::Result<()> {
         let _lock = self.lock_decisions()?;
         let record = self.read_record(id)?;
         anyhow::ensure!(record.decision_id_hex == id, "decision identity mismatch");
@@ -965,6 +965,9 @@ impl OperatorStore {
             &api::ExecutionStatus::Unresolved,
         )?;
         let dir = self.decision_dir(id);
+        if let Some(evidence) = approvals {
+            atomic_write(&dir.join("signed_governance_v1.json"), evidence)?;
+        }
         atomic_write(&dir.join("delivery_intent.json"), &serde_json::to_vec(id)?)?;
         #[cfg(unix)]
         fs::File::open(self.root.join("decisions"))?.sync_all()?;
@@ -2067,21 +2070,21 @@ mod tests {
         let id = store
             .write_verified_decision(&token, &proof, &state, &candidates, &verdicts, &decision)
             .unwrap();
-        assert!(store.begin_signed_delivery(&id).is_err());
+        assert!(store.begin_signed_delivery(&id, None).is_err());
         store
             .write_execution_binding_vector_hash(&id, &Hash32([1; 32]))
             .unwrap();
         store
             .write_execution_ready_packet_hash(&id, &Hash32([2; 32]))
             .unwrap();
-        assert!(store.begin_signed_delivery(&id).is_err());
+        assert!(store.begin_signed_delivery(&id, None).is_err());
         store
             .write_execution_boundary_refinement_hash(&id, &Hash32([3; 32]))
             .unwrap();
-        store.begin_signed_delivery(&id).unwrap();
+        store.begin_signed_delivery(&id, None).unwrap();
         drop(store);
         let store = OperatorStore::new(tmp.path()).unwrap();
-        assert!(store.begin_signed_delivery(&id).is_err());
+        assert!(store.begin_signed_delivery(&id, None).is_err());
         store.update_retention_settings(Some(1), None).unwrap();
         assert_eq!(store.prune_decisions().unwrap(), 0);
         let read = || store.read_record(&id).unwrap().summary.execution_status;
@@ -2090,7 +2093,7 @@ mod tests {
             .write_execution_result(&id, true, None, "idempotent_http".into(), 4)
             .unwrap();
         assert!(matches!(read(), op_api::ExecutionStatus::Success));
-        assert!(store.begin_signed_delivery(&id).is_err());
+        assert!(store.begin_signed_delivery(&id, None).is_err());
         assert!(store
             .write_execution_result(&id, false, None, "idempotent_http".into(), 5)
             .is_err());

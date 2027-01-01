@@ -81,8 +81,10 @@ fn read_regular_utf8_file_bounded(path: &FsPath, max_total_bytes: u64) -> anyhow
 }
 
 mod events;
+mod governance;
 mod http_middleware;
 mod production;
+pub use governance::approval_request;
 mod util;
 
 use self::util::{
@@ -254,34 +256,42 @@ struct AppState {
 
 #[derive(Clone)]
 struct SignedRegistryExecutionReadyBridge {
+    admission: Option<governance::Admission>,
     signed_registry_state: mprd_zk::registry_state::SignedRegistryStateV1,
     registry_state_verifying_key: mprd_core::crypto::TokenVerifyingKey,
     manifest_verifying_key: mprd_core::crypto::TokenVerifyingKey,
 }
 
 impl orchestrator::ExecutionReadyBridge for SignedRegistryExecutionReadyBridge {
+    fn admitted_governance(
+        &self,
+        token: &mprd_core::DecisionToken,
+    ) -> mprd_core::Result<Option<mprd_core::GovernanceAdmissionWitnessV1>> {
+        self.admission
+            .as_ref()
+            .map(|a| a.witness(token))
+            .transpose()
+    }
+
     fn prepare_execution_ready<'a>(
         &self,
         verified: mprd_core::VerifiedBundle<'a>,
         state: &'a mprd_core::StateSnapshot,
         governance: Option<mprd_core::GovernanceAdmissionWitnessV1>,
     ) -> mprd_core::Result<mprd_core::ExecutionReadyBundle<'a>> {
-        if governance.is_some() {
+        if self.admitted_governance(verified.token())? != governance {
             return Err(mprd_core::MprdError::InvalidInput(
                 "production serve ready bridge requires a concrete governance gate packet".into(),
             ));
         }
 
-        // The production serve path has the verifier-trusted registry checkpoint but not a
-        // concrete GovernanceGateInput packet. The zk bridge still re-derives and checks the
-        // canonical state-prepared governance rails fail-closed.
         mprd_zk::prepare_execution_ready_from_signed_registry_and_governance_v1(
             verified,
             state,
             self.signed_registry_state.clone(),
             self.registry_state_verifying_key.clone(),
             self.manifest_verifying_key.clone(),
-            None,
+            self.admission.as_ref().map(governance::Admission::gate),
         )
     }
 }
@@ -629,12 +639,10 @@ async fn run_handler(
             let core_config = build_production_core_config(&config)?;
             production::reject_used_slot(&core_config, &plan)?;
             let checkpoint = mprd_zk::registry_state::RegistryStateProvider::get(registry_provider.as_ref())?;
-            if checkpoint.image_id_for_policy(&plan.policy) != Some(production::embedded_image()?) {
-                return Err(mprd_core::MprdError::ConfigError(
-                    "signed manifest differs from the embedded MPB guest".into()
-                ));
-            }
-
+            production::checked_image(&config, &checkpoint, &plan.policy)?;
+            let admission = governance::authorize(
+                &config, &signed_registry, &mprd_core::StateProvider::snapshot(&state_provider)?,
+            )?;
             // 7. Setup Token Factory (Real Signing)
             let token_factory = mprd_core::components::CryptoDecisionTokenFactory::new(signing_key);
 
@@ -790,6 +798,7 @@ async fn run_handler(
                  inner: Box<dyn mprd_core::ExecutorAdapter + Send + Sync>,
                  config: &'a super::MprdConfigFile,
                  registry: &'a SignedRegistryStateV1,
+                 admission: Option<&'a governance::Admission>,
                  store: &'a op_store::OperatorStore,
              }
              impl mprd_core::ExecutorAdapter for BoxedExecutor<'_> {
@@ -805,8 +814,13 @@ async fn run_handler(
                      ready: &mprd_core::ExecutionReadyBundle<'_>,
                  ) -> mprd_core::Result<mprd_core::ExecutionResult> {
                      production::recheck_inputs(self.config, self.registry, &ready.token().state_hash, &ready.token().state_ref)?;
+                     if let Some(admission) = self.admission {
+                         admission.recheck(ready.token())?;
+                     }
                      let id = hex::encode(op_store::decision_id_v1(ready.token()).0);
-                     self.store.begin_signed_delivery(&id).map_err(|e|
+                     self.store.begin_signed_delivery(
+                         &id, self.admission.map(governance::Admission::evidence),
+                     ).map_err(|e|
                          mprd_core::MprdError::ExecutionError(format!("cannot record signed handoff: {e}")))?;
                      let start = Instant::now();
                      let mut result = self.inner.execute_ready(ready)?;
@@ -823,11 +837,16 @@ async fn run_handler(
                  }
              }
 
-             let executor = BoxedExecutor { inner: guarded_executor, config: &config, registry: &signed_registry, store: &store };
              let ready_bridge = SignedRegistryExecutionReadyBridge {
+                 admission,
                  signed_registry_state: signed_registry.clone(),
                  registry_state_verifying_key: registry_vk.clone(),
                  manifest_verifying_key: registry_vk.clone(),
+             };
+
+             let executor = BoxedExecutor {
+                 inner: guarded_executor, config: &config, registry: &signed_registry, store: &store,
+                 admission: ready_bridge.admission.as_ref(),
              };
 
              // Wrapper for Box<dyn ZkAttestor> to satisfy ZkAttestor trait bound
@@ -1548,8 +1567,53 @@ fn ipfs_component_health(config: &super::MprdConfigFile) -> op_api::ComponentHea
     }
 }
 
+/// Check the signed snapshot's actual policy against both the manifest and
+/// the embedded release guest. A configured hexadecimal string is insufficient.
+pub(super) fn signed_image(config: &super::MprdConfigFile) -> Result<[u8; 32]> {
+    use mprd_core::StateProvider;
+    let path = config
+        .registry_state_path
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing registry path"))?;
+    let key = mprd_core::TokenVerifyingKey::from_hex(
+        config
+            .registry_verifying_key_hex
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing registry key"))?,
+    )?;
+    let raw = read_regular_file_bounded(path, MAX_SERVE_JSON_FILE_BYTES)?;
+    let registry: mprd_zk::registry_state::SignedRegistryStateV1 = serde_json::from_slice(&raw)?;
+    registry.verify_with_key(&key)?;
+    registry.state.verify_manifest(&key)?;
+    let state = load_signed_state_provider_from_config(config)?.snapshot()?;
+    let policy = production::policy_pin(&state)?;
+    Ok(production::checked_image(config, &registry.state, &policy)?)
+}
+
 fn risc0_component_health(config: &super::MprdConfigFile) -> op_api::ComponentHealth {
     let now = now_ms();
+    if matches!(
+        config.mode.trim().to_ascii_lowercase().as_str(),
+        "trustless" | "private"
+    ) {
+        let (status, message) = match signed_image(config) {
+            Ok(id) => (
+                op_api::HealthLevel::Healthy,
+                format!("Signed MPB guest {}", hex::encode(id)),
+            ),
+            Err(_) => (
+                op_api::HealthLevel::Unavailable,
+                "Cannot verify the signed MPB guest. Run mprd doctor.".into(),
+            ),
+        };
+        return op_api::ComponentHealth {
+            status,
+            version: Some("risc0".into()),
+            last_check: now,
+            message: Some(message),
+            effect_barrier_summary: None,
+        };
+    }
     let Some(image_id) = config.risc0_image_id.as_deref() else {
         return op_api::ComponentHealth {
             status: op_api::HealthLevel::Unavailable,
@@ -1783,6 +1847,15 @@ fn validate_serve_startup_config(
         RegistryStateProvider, SignedRegistryStateV1, SignedStaticRegistryStateProvider,
     };
 
+    if config.signed_governance.is_some()
+        && (insecure_demo
+            || !matches!(
+                config.mode.trim().to_ascii_lowercase().as_str(),
+                "trustless" | "private"
+            ))
+    {
+        anyhow::bail!("signed governance requires production serve");
+    }
     if insecure_demo {
         return Ok(());
     }
@@ -1821,7 +1894,8 @@ fn validate_serve_startup_config(
     let state = RegistryStateProvider::get(registry_provider.as_ref())?;
 
     let state_provider = load_signed_state_provider_from_config(config)?;
-    mprd_core::StateProvider::snapshot(&state_provider)?;
+    let snapshot = mprd_core::StateProvider::snapshot(&state_provider)?;
+    governance::authorize(config, &signed_registry, &snapshot)?;
     let core_config = build_production_core_config(config)?;
     let _ = mprd_core::components::wrap_signed_offer_executor(
         Box::new(mprd_core::components::LoggingExecutorAdapter::new()),
@@ -3424,7 +3498,7 @@ pub fn run(
             "trustless" | "private"
         )
     {
-        production::embedded_image()?;
+        signed_image(&config)?;
         if std::env::var_os("RISC0_DEV_MODE").is_some() {
             anyhow::bail!("unset RISC0_DEV_MODE for production serve");
         }

@@ -232,6 +232,9 @@ enum Commands {
         verbose: bool,
     },
 
+    /// Print role-specific signing requests for a governed, signed offer
+    ApprovalRequest,
+
     /// Serve MPRD as an HTTP API
     Serve {
         /// Bind address
@@ -904,6 +907,9 @@ fn main() -> Result<()> {
             check_ipfs,
         } => commands::status::run(check_tau, check_ipfs, cli.config.clone()),
         Commands::Doctor { verbose } => commands::doctor::run(cli.config, verbose),
+        Commands::ApprovalRequest => {
+            commands::serve::approval_request(&commands::load_config(cli.config)?)
+        }
         Commands::Serve {
             bind,
             registry_state,

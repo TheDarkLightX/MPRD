@@ -105,8 +105,18 @@ pub fn run(check_tau: bool, check_ipfs: bool, config_path: Option<PathBuf>) -> R
 
     // Risc0 status
     println!("🔐 Risc0 ZK");
-    if let Some(ref image_id) = config.risc0_image_id {
-        if image_id == "0000000000000000000000000000000000000000000000000000000000000000" {
+    if matches!(
+        config.mode.trim().to_ascii_lowercase().as_str(),
+        "trustless" | "private"
+    ) {
+        match super::serve::signed_image(&config) {
+            Ok(id) => println!("   Verified signed MPB guest {}", hex::encode(id)),
+            Err(err) => println!("   Signed MPB guest unavailable. {err}"),
+        }
+    } else if let Some(ref image_id) = config.risc0_image_id {
+        if image_id.len() != 64 || !image_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            println!("   Invalid image ID");
+        } else if image_id == "0000000000000000000000000000000000000000000000000000000000000000" {
             println!("   Status: ⚠️ Placeholder image ID (not production ready)");
         } else {
             println!("   Status: ✅ Configured");
