@@ -64,8 +64,11 @@ jobs:
       - name: Install pinned nightly toolchain
         run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
 
+      # Compile the runner on stable. The targets still use the pinned nightly.
       - name: Install cargo-fuzz
-        run: cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version 0.13.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 install cargo-fuzz --locked --version 0.13.2
 
       - name: Run RC1 fuzz smoke campaign
         env:
