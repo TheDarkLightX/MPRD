@@ -2148,6 +2148,27 @@ pub fn prepare_attestation_ready<'a>(
     decision: &'a Decision,
     state: &'a StateSnapshot,
 ) -> Result<AttestationReadyBundle<'a>> {
+    prepare_attestation_with_admission(token, decision, state, None)
+}
+
+fn reconcile_governance_admission(
+    from_state: Option<GovernanceAdmissionWitnessV1>,
+    admitted: Option<GovernanceAdmissionWitnessV1>,
+) -> Result<Option<GovernanceAdmissionWitnessV1>> {
+    if from_state.is_some() && admitted.is_some() && from_state != admitted {
+        return Err(MprdError::InvalidInput(
+            "governance admission differs from signed state before attestation".into(),
+        ));
+    }
+    Ok(from_state.or(admitted))
+}
+
+pub(crate) fn prepare_attestation_with_admission<'a>(
+    token: &'a DecisionToken,
+    decision: &'a Decision,
+    state: &'a StateSnapshot,
+    admitted: Option<GovernanceAdmissionWitnessV1>,
+) -> Result<AttestationReadyBundle<'a>> {
     if token.policy_hash != decision.policy_hash {
         return Err(MprdError::InvalidInput(
             "token policy_hash drifted from selected decision before attestation".into(),
@@ -2168,7 +2189,8 @@ pub fn prepare_attestation_ready<'a>(
             "token chosen_action_hash drifted from selected decision before attestation".into(),
         ));
     }
-    let governance = governance_admission_witness_v1(state)?;
+    let governance =
+        reconcile_governance_admission(governance_admission_witness_v1(state)?, admitted)?;
     let execution_authorization = execution_authorization_attestation_from_fields_v1(
         &token.policy_hash,
         &token.policy_ref,
@@ -3385,6 +3407,20 @@ mod tests {
         let mut proof = proof;
         insert_governance_attestation_metadata_v1(&mut proof.attestation_metadata, &governance);
 
+        let conflict = governance_admission_witness_from_fields_v1(
+            GovernanceUpdateKindV1::SafetyRuleChange,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            prepare_attestation_with_admission(&token, &decision, &state, Some(conflict)).is_err()
+        );
+        let aligned =
+            prepare_attestation_with_admission(&token, &decision, &state, Some(governance))
+                .unwrap();
+        assert_eq!(aligned.governance(), Some(&governance));
         let attestation_ready =
             prepare_attestation_ready(&token, &decision, &state).expect("attestation ready");
         let execution_ready = prepare_execution_ready_with_authorization(

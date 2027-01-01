@@ -142,6 +142,7 @@ fn sample_signed_registry_bridge() -> SignedRegistryExecutionReadyBridge {
         guest_image_manifest: manifest,
     };
     SignedRegistryExecutionReadyBridge {
+        admission: None,
         signed_registry_state: SignedRegistryStateV1::sign(&key, 456, state).expect("sign"),
         registry_state_verifying_key: vk.clone(),
         manifest_verifying_key: vk,

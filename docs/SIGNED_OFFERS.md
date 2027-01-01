@@ -42,6 +42,10 @@ This is a one-attempt contract. A process exit after reservation may prevent del
 
 Both the verified decision and execution-ready audit writes are required before production delivery. The service reloads the registry and reauthenticates the current state before handing off to the configured sink. A changed or unreadable input stops the handoff. This still leaves a race after the final observation. A receiver requiring atomic epoch transitions must coordinate with its state authority.
 
+## Image checks
+
+Signed server startup, `mprd doctor`, `mprd status` and the operator image check resolve the policy in the authenticated snapshot. The registry must map that policy to an MPB v1 guest with a source mapping. Its signed image must match the embedded, qualified guest. The legacy all-zero or absent `risc0_image_id` adds no extra pin. A supplied nonzero image ID must match. The run handler repeats this check using the checkpoint for the current request.
+
 ## Qualification
 
 Run the [RISC Zero 3.2.0 release checks](../methods/README.md). The local Tau installer deliberately omits the guest images. The signed profile requires the proof build and independently authorized manifests. A temporary test key cannot authorize a live deployment.
@@ -55,3 +59,58 @@ Before calling the guarded executor, signed serving persists a delivery intent t
 A positive acknowledgement produces `success`. An explicit negative result produces `failed`. Missing or malformed responses leave the intent unresolved. If the sink responds but the final audit write fails, the API preserves the reported result with a reconciliation warning. The operator store records duration and executor name and omits the receiver's free-form message. No status update authorizes another attempt.
 
 The qualification gate covers a local receiver that accepts a request and returns an incomplete acknowledgement. It requires one request, an unresolved decision, a pending effect marker, refusal of the reordered request, and refusal to restart active service while the marker remains pending. Keep operator and nonce storage on the same persistent installation across restarts. Receiver reconciliation remains an operator decision.
+
+## Governed offers
+
+A deployment can require separate operators to approve one exact signed offer. Use this profile for a fixed owner, node, action and pair of epochs. The snapshot signer sets `mprd_governance_v1` to a `Value::String` containing the update kind. The local operator adds a matching `signed_governance` section to the server configuration. Either one alone stops the request. Existing signed deployments without either setting continue to use their existing admission rules. Never infer a governance requirement from an action name.
+
+| Signed update kind | App approval | Safety approval |
+| --- | --- | --- |
+| `policy_tweak` | Required | Optional |
+| `safety_rule_change` | Optional | Required |
+| `agent_capability_expand` | Required | Required |
+
+Every supplied signature must verify. The two public keys must be distinct. Changes to the signed action, update kind, destination, role keys, owner, node, registry checkpoint, state or epochs require fresh approvals.
+
+### Prepare a request
+
+Add the following section to the existing signed service configuration. Replace all placeholders. Use lowercase hex for the 32-byte policy hash and both verifying keys. Pin the actual registry and snapshot epochs. The offer label must exist in that snapshot. The executor must be `idempotent_http` or `idempotent_file` with an absolute file destination.
+
+```json
+{
+  "signed_governance": {
+    "owner": "editorial",
+    "node": "release-worker",
+    "policy_hash_hex": "<registered policy hash>",
+    "policy_epoch": 1,
+    "state_epoch": 41,
+    "update_kind": "agent_capability_expand",
+    "offer_label": "publish",
+    "app_key_hex": "<app verifying key>",
+    "safety_key_hex": "<safety verifying key>",
+    "approvals_path": "/srv/mprd/approvals.json"
+  }
+}
+```
+
+Generate the request with the full CLI. A reviewer only needs public verification material, the signed documents and the deployment settings for this operation. Leave the service token signing key out of the review configuration. Protect the request file because it includes the action and its parameters.
+
+```bash
+umask 077
+mprd --config review.json approval-request > request.json
+```
+
+Reviewers should regenerate the request independently from trusted inputs. Compare the destination, exact action, policy and epoch pins. Sign the decoded bytes of the relevant `app_message_hex` or `safety_message_hex` field with Ed25519. Signing the hex text or reformatting the JSON changes the message. The wire format is a compact JSON array of domain `MPRD_SIGNED_OFFER_APPROVAL_V1`, role and ordered subject. Do not send private keys to the server. Place the signatures in the configured file atomically before startup. Omit any unused optional role.
+
+```json
+{
+  "app_signature_hex": "<64-byte signature in hex>",
+  "safety_signature_hex": "<64-byte signature in hex>"
+}
+```
+
+### Check a handoff
+
+The usual run request still contains only proposal labels. The winning action must match the authorized action before proving. The registry bridge checks the same governance witness at execution. A changed or missing approval file stops delivery even if the proof is valid. The operator store writes `signed_governance_v1.json` with the exact role messages and signatures before recording handoff intent. Retain the config, approved checkpoint and signed snapshot for independent comparison. The receiver sees the admitted governance fields. A receiver that requires independent approval verification needs the signed evidence through a trusted channel.
+
+The host verifies the detached signatures. The MPB receipt covers the signed inputs, evaluation and selection. The profile assumes a trusted operator configuration, protected local storage and a single active writer. It does not implement global namespace ownership, distributed revocation or an atomic transition between the last file check and remote delivery.

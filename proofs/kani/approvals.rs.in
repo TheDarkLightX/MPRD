@@ -1,0 +1,64 @@
+// Unobserved resources and diagnostic text are outside these predicates.
+type PathBuf = ();
+type GovernanceGateInput = ();
+type PolicyHash = Hash32;
+type StateHash = Hash32;
+type NonceHash = Hash32;
+#[derive(Debug)]
+pub enum MprdError { InvalidInput(&'static str) }
+type Result<T> = std::result::Result<T, MprdError>;
+
+#[kani::proof]
+fn required_roles_are_exact() {
+    use GovernanceUpdateKindV1::*;
+    let kind: GovernanceUpdateKindV1 = kani::any();
+    let app: bool = kani::any();
+    let safety: bool = kani::any();
+    let link: bool = kani::any();
+    let result = governance_admission_witness_from_fields_v1(kind, app, safety, link);
+    let both = app && safety;
+    let authorized = both || (app && kind == PolicyTweak) || (safety && kind == SafetyRuleChange);
+    assert_eq!(result.is_ok(), link && authorized);
+    if let Ok(w) = result {
+        assert!(w.link_ok && w.update_kind == kind);
+        assert_eq!(w.profile_app_ok, app);
+        assert_eq!(w.profile_safety_ok, safety);
+    }
+}
+
+#[kani::proof]
+fn reconciliation_is_lossless_or_rejected() {
+    let state: Option<GovernanceAdmissionWitnessV1> = kani::any();
+    let gate: Option<GovernanceAdmissionWitnessV1> = kani::any();
+    match reconcile_governance_admission(state, gate) {
+        Err(_) => assert!(state.is_some() && gate.is_some() && state != gate),
+        Ok(w) => {
+            assert!(state.is_none() || state == w);
+            assert!(gate.is_none() || gate == w);
+            assert_eq!(w.is_some(), state.is_some() || gate.is_some());
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(34)]
+fn approved_target_is_exact() {
+    let a = Admission {
+        policy: kani::any(), policy_ref: kani::any(), state_hash: kani::any(),
+        state_ref: kani::any(), action_hash: kani::any(), nonce: kani::any(),
+        path: (), gate: (), evidence: vec![], approvals: vec![],
+    };
+    let t = DecisionToken {
+        policy_hash: kani::any(), policy_ref: kani::any(), state_hash: kani::any(),
+        state_ref: kani::any(), chosen_action_hash: kani::any(), nonce_or_tx_hash: kani::any(),
+        signature: vec![], timestamp_ms: kani::any(),
+    };
+    let epochs = a.policy_ref.policy_epoch == t.policy_ref.policy_epoch
+        && a.state_ref.state_epoch == t.state_ref.state_epoch;
+    let provenance = a.policy_ref.registry_root == t.policy_ref.registry_root
+        && a.state_ref.state_source_id == t.state_ref.state_source_id
+        && a.state_ref.state_attestation_hash == t.state_ref.state_attestation_hash;
+    let payload = a.policy == t.policy_hash && a.action_hash == t.chosen_action_hash
+        && a.state_hash == t.state_hash && a.nonce == t.nonce_or_tx_hash;
+    assert_eq!(a.matches_token(&t), epochs && provenance && payload);
+}
