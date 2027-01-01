@@ -9,6 +9,7 @@
  * @postcondition Events are coalesced and delivered in order
  */
 
+import { isDecisionEvent } from './decisionEvents';
 import type { PipelineEvent } from '../api/types';
 
 // =============================================================================
@@ -46,12 +47,13 @@ interface CoalesceWindow {
 
 function getEventPriority(event: PipelineEvent): EventPriority {
     // Trust-critical events: posture changes, critical alerts
+    if (event.type === 'execution_unresolved') return 'critical';
     if (event.type === 'alert_raised' && event.alert?.severity === 'critical') {
         return 'critical';
     }
 
     // High priority: decision completions, stage failures
-    if (event.type === 'decision_completed') {
+    if (isDecisionEvent(event)) {
         return 'high';
     }
     if (event.error) {

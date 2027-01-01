@@ -136,7 +136,7 @@ pub enum Verdict {
     Denied,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofStatus {
     Verified,
@@ -144,12 +144,24 @@ pub enum ProofStatus {
     Pending,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStatus {
     Success,
     Failed,
     Skipped,
+    /// Handoff began. No final acknowledgement has been recorded.
+    Unresolved,
+}
+
+impl ExecutionStatus {
+    pub fn alert(&self, id: &str) -> Option<String> {
+        match self {
+            Self::Failed => Some(format!("Execution failed for decision {id}")),
+            Self::Unresolved => Some(format!("Check delivery for decision {id} before any retry")),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -79,6 +79,25 @@ jobs:
       - name: Test (gate)
         run: cargo test --workspace --all-targets
 
+  operator-ui:
+    name: Operator dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tools/operator-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tools/operator-ui/package-lock.json
+      - run: npm ci --ignore-scripts --no-fund --no-audit
+      - run: npm test
+      - run: npm run lint -- --max-warnings 10
+      - run: npm run build
+
   installer:
     name: Installer consent and notices
     runs-on: ubuntu-latest

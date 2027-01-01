@@ -47,3 +47,11 @@ Both the verified decision and execution-ready audit writes are required before 
 Run the [RISC Zero 3.2.0 release checks](../methods/README.md). The local Tau installer deliberately omits the guest images. The signed profile requires the proof build and independently authorized manifests. A temporary test key cannot authorize a live deployment.
 
 MPB uses the VM SHA-256 provider. The host computes the expected commitments independently with sha2. Every offer stays in the ordered commitment. The guest evaluates policy only when the offer could beat the current winner. Ties preserve the earlier winner. The default proving segment exponent is 18. MPRD_MPB_SEGMENT_PO2 accepts 16 through 20.
+
+## Following a handoff in the operator API
+
+Before calling the guarded executor, signed serving persists a delivery intent tied to the decision ID. The operator store requires the verified decision, permitted verdict and all three audit hashes. The status is `unresolved` until a definitive response is recorded. Read it through the decisions API with the pending filter. The terminal panel shows WAIT. An unresolved record is excluded from automatic decision pruning, including after a restart. Review the decision, permanent slot and receiver journal together. An intent alone does not establish that the request left the process.
+
+A positive acknowledgement produces `success`. An explicit negative result produces `failed`. Missing or malformed responses leave the intent unresolved. If the sink responds but the final audit write fails, the API preserves the reported result with a reconciliation warning. The operator store records duration and executor name and omits the receiver's free-form message. No status update authorizes another attempt.
+
+The qualification gate covers a local receiver that accepts a request and returns an incomplete acknowledgement. It requires one request, an unresolved decision, a pending effect marker, refusal of the reordered request, and refusal to restart active service while the marker remains pending. Keep operator and nonce storage on the same persistent installation across restarts. Receiver reconciliation remains an operator decision.

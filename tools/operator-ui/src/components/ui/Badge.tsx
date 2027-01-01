@@ -59,7 +59,7 @@ export function Badge({
 export function StatusBadge({
     status
 }: {
-    status: 'allowed' | 'denied' | 'verified' | 'failed' | 'pending' | 'success' | 'skipped'
+    status: 'allowed' | 'denied' | 'verified' | 'failed' | 'pending' | 'success' | 'skipped' | 'unresolved'
 }) {
     const config: Record<string, { variant: BadgeVariant; label: string }> = {
         allowed: { variant: 'healthy', label: 'Allowed' },
@@ -69,6 +69,7 @@ export function StatusBadge({
         pending: { variant: 'degraded', label: 'Pending' },
         success: { variant: 'healthy', label: 'Success' },
         skipped: { variant: 'default', label: 'Skipped' },
+        unresolved: { variant: 'degraded', label: 'Unresolved' },
     };
 
     const { variant, label } = config[status] || { variant: 'default', label: status };

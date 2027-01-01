@@ -44,9 +44,14 @@ impl AutopilotStateFileV1 {
 }
 
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    use std::io::Write;
+    let parent = path.parent().context("missing audit parent directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -262,7 +267,7 @@ fn validate_execution_status_transition(
         ));
     }
     match (current, next) {
-        (&Skipped, &Success) | (&Skipped, &Failed) => Ok(()),
+        (&Skipped, &Unresolved) | (&Skipped | &Unresolved, &Success | &Failed) => Ok(()),
         (&Success, &Success) | (&Failed, &Failed) => Ok(()),
         _ => Err(anyhow::anyhow!(
             "invalid execution status transition: {current:?} -> {next:?}"
@@ -930,6 +935,43 @@ impl OperatorStore {
         Ok(())
     }
 
+    // A pruning pass must not race the transition to an unresolved delivery.
+    // The lock is released before any call to the executor.
+    fn lock_decisions(&self) -> anyhow::Result<fs::File> {
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join(".decisions.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    pub fn begin_signed_delivery(&self, id: &str) -> anyhow::Result<()> {
+        let _lock = self.lock_decisions()?;
+        let record = self.read_record(id)?;
+        anyhow::ensure!(record.decision_id_hex == id, "decision identity mismatch");
+        let proof = &record.proof;
+        anyhow::ensure!(
+            proof.execution_binding_vector_hash.is_some()
+                && proof.execution_ready_packet_hash.is_some()
+                && proof.execution_boundary_refinement_hash.is_some(),
+            "incomplete signed execution checkpoint"
+        );
+        validate_execution_status_transition(
+            &record.summary.verdict,
+            &record.summary.proof_status,
+            &record.summary.execution_status,
+            &api::ExecutionStatus::Unresolved,
+        )?;
+        let dir = self.decision_dir(id);
+        atomic_write(&dir.join("delivery_intent.json"), &serde_json::to_vec(id)?)?;
+        #[cfg(unix)]
+        fs::File::open(self.root.join("decisions"))?.sync_all()?;
+        self.invalidate_cache();
+        Ok(())
+    }
+
     pub fn write_execution_result(
         &self,
         decision_id_hex: &str,
@@ -938,6 +980,7 @@ impl OperatorStore {
         executor: String,
         duration_ms: u64,
     ) -> anyhow::Result<()> {
+        let _lock = self.lock_decisions()?;
         let record = self.read_record(decision_id_hex)?;
         let next_status = if success {
             api::ExecutionStatus::Success
@@ -990,6 +1033,20 @@ impl OperatorStore {
         )? {
             record.summary.proof_status = update.proof_status;
             record.proof.verified_at_ms = update.verified_at_ms;
+        }
+
+        if let Some(intent) = Self::read_optional_json_file::<String>(
+            &self
+                .decision_dir(decision_id_hex)
+                .join("delivery_intent.json"),
+            Self::MAX_OPERATOR_STATUS_BYTES,
+            "signed delivery intent",
+        )? {
+            anyhow::ensure!(
+                intent == decision_id_hex && intent == record.decision_id_hex,
+                "signed delivery intent identity mismatch"
+            );
+            record.summary.execution_status = api::ExecutionStatus::Unresolved;
         }
 
         if let Some(update) = Self::read_optional_json_file::<OperatorExecutionUpdateV1>(
@@ -1085,6 +1142,7 @@ impl OperatorStore {
             return Ok(0);
         }
 
+        let _lock = self.lock_decisions()?;
         let decisions_dir = self.root.join("decisions");
         let mut entries: Vec<(String, i64)> = Vec::new();
         for entry in fs::read_dir(&decisions_dir)? {
@@ -1148,6 +1206,19 @@ impl OperatorStore {
 
         for id in &remove_ids {
             let dir = self.decision_dir(id);
+            // Never discard evidence for a delivery with an unknown outcome,
+            // including a malformed or unreadable acknowledgement.
+            if dir.join("delivery_intent.json").try_exists()?
+                && !self.read_record(id).is_ok_and(|r| {
+                    matches!(
+                        r.summary.execution_status,
+                        api::ExecutionStatus::Success | api::ExecutionStatus::Failed
+                    )
+                })
+            {
+                keep.insert(id.clone());
+                continue;
+            }
             if fs::remove_dir_all(&dir).is_ok() {
                 removed += 1;
             }
@@ -1984,6 +2055,46 @@ mod tests {
         assert!(receipt.starts_with(&mprd_core::wire::MAGIC));
         assert_eq!(limits, proof.limits_bytes);
         assert_eq!(preimage, proof.chosen_action_preimage);
+    }
+
+    #[test]
+    fn unresolved_delivery_survives_restart_and_retention() {
+        let tmp = TempDir::new().unwrap();
+        let store = OperatorStore::new(tmp.path()).unwrap();
+        let (mut token, proof, state, candidates, verdicts, decision) =
+            sample_mpb_lite_decision_inputs();
+        token.timestamp_ms = 1;
+        let id = store
+            .write_verified_decision(&token, &proof, &state, &candidates, &verdicts, &decision)
+            .unwrap();
+        assert!(store.begin_signed_delivery(&id).is_err());
+        store
+            .write_execution_binding_vector_hash(&id, &Hash32([1; 32]))
+            .unwrap();
+        store
+            .write_execution_ready_packet_hash(&id, &Hash32([2; 32]))
+            .unwrap();
+        assert!(store.begin_signed_delivery(&id).is_err());
+        store
+            .write_execution_boundary_refinement_hash(&id, &Hash32([3; 32]))
+            .unwrap();
+        store.begin_signed_delivery(&id).unwrap();
+        drop(store);
+        let store = OperatorStore::new(tmp.path()).unwrap();
+        assert!(store.begin_signed_delivery(&id).is_err());
+        store.update_retention_settings(Some(1), None).unwrap();
+        assert_eq!(store.prune_decisions().unwrap(), 0);
+        let read = || store.read_record(&id).unwrap().summary.execution_status;
+        assert!(matches!(read(), op_api::ExecutionStatus::Unresolved));
+        store
+            .write_execution_result(&id, true, None, "idempotent_http".into(), 4)
+            .unwrap();
+        assert!(matches!(read(), op_api::ExecutionStatus::Success));
+        assert!(store.begin_signed_delivery(&id).is_err());
+        assert!(store
+            .write_execution_result(&id, false, None, "idempotent_http".into(), 5)
+            .is_err());
+        assert_eq!(store.prune_decisions().unwrap(), 1);
     }
 
     #[test]

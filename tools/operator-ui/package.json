@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "tsc -p tsconfig.tests.json && node --test tests/dist/tests",
+    "test": "tsc -p tsconfig.tests.json && node --test tests/dist/tests/*.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

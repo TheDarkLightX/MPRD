@@ -86,7 +86,7 @@ export interface ResolvePendingEffectBarrierResult {
 
 export type Verdict = 'allowed' | 'denied';
 export type ProofStatus = 'verified' | 'failed' | 'pending';
-export type ExecutionStatus = 'success' | 'failed' | 'skipped';
+export type ExecutionStatus = 'success' | 'failed' | 'skipped' | 'unresolved';
 
 export interface DecisionSummary {
     id: string;
@@ -270,7 +270,7 @@ export type PipelineStage =
     | 'verify'
     | 'execute';
 
-export type StageStatus = 'pending' | 'active' | 'complete' | 'failed';
+export type StageStatus = 'pending' | 'active' | 'complete' | 'failed' | 'unresolved';
 
 export interface PipelineStageInfo {
     stage: PipelineStage;
@@ -291,6 +291,9 @@ export interface LivePipelineState {
 export type PipelineEventType =
     | 'stage_started'
     | 'stage_completed'
+    | 'decision_recorded'
+    | 'decision_verified'
+    | 'execution_unresolved'
     | 'decision_completed'
     | 'alert_raised';
 

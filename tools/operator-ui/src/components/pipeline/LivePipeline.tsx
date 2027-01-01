@@ -69,6 +69,12 @@ const statusStyles: Record<StageStatus, {
         connectorClass: 'bg-healthy-500',
         labelClass: 'text-healthy-400',
     },
+    unresolved: {
+        nodeClass: 'bg-degraded-500/10 border-degraded-500/50',
+        iconClass: 'text-degraded-400',
+        connectorClass: 'bg-degraded-500',
+        labelClass: 'text-degraded-400 font-medium',
+    },
     failed: {
         nodeClass: 'bg-critical-500/10 border-critical-500/50 shadow-glow-critical',
         iconClass: 'text-critical-400',
@@ -183,6 +189,7 @@ function CompactPipeline({ stageMap }: { stageMap: Map<PipelineStage, PipelineSt
                     active: 'bg-accent-400 animate-pulse',
                     complete: 'bg-healthy-400',
                     failed: 'bg-critical-400',
+                    unresolved: 'bg-degraded-400',
                 }[status];
 
                 return (
@@ -224,6 +231,14 @@ export function LivePipeline({ state, compact = false, connected = null }: LiveP
     const hasError = state?.stages.some(s => s.status === 'failed');
     const activeStage = state?.stages.find(s => s.status === 'active');
 
+    const execution = stageMap.get('execute')?.status;
+    const verified = stageMap.get('verify')?.status === 'complete';
+    const summary = execution === 'unresolved' ? 'Delivery unresolved. Check the receiver before retrying.'
+        : hasError ? 'Decision failed'
+        : execution === 'complete' ? 'Execution confirmed'
+        : verified ? 'Proof verified. Awaiting execution outcome.'
+        : 'Decision recorded. Awaiting verification.';
+
     if (compact) {
         return <CompactPipeline stageMap={stageMap} />;
     }
@@ -237,7 +252,7 @@ export function LivePipeline({ state, compact = false, connected = null }: LiveP
                         ? 'Waiting for next decision...'
                         : activeStage
                             ? `Processing: ${activeStage.stage}`
-                            : 'Processing decision'
+                            : summary
                 }
                 action={
                     connected === false ? (

@@ -132,12 +132,12 @@ fn derive_alerts(store: &OperatorStore, limit: usize) -> Result<Vec<AlertRow>> {
             break;
         }
 
-        if matches!(d.execution_status, op_api::ExecutionStatus::Failed) {
+        if let Some(message) = d.execution_status.alert(&decision_id) {
             let id = format!("execution_error:{decision_id}");
             let acknowledged = store.is_alert_acknowledged(&id);
             alerts.push(AlertRow {
                 severity: op_api::AlertSeverity::Warning,
-                message: format!("Execution failed ({decision_id})"),
+                message,
                 ts: d.timestamp,
                 acknowledged,
             });
@@ -297,6 +297,7 @@ fn render_panel(
                 op_api::ExecutionStatus::Success => "OK  ",
                 op_api::ExecutionStatus::Failed => "FAIL",
                 op_api::ExecutionStatus::Skipped => "SKIP",
+                op_api::ExecutionStatus::Unresolved => "WAIT",
             };
             let policy_prefix = if d.policy_hash.len() >= 12 {
                 &d.policy_hash[..12]

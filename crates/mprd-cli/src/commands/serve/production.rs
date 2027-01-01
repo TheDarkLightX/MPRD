@@ -323,16 +323,29 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires real embedded MPB guest and local r0vm"]
     async fn live_signed_mpb_receipt_to_file() {
-        exercise_signed_sink(false).await;
+        exercise_signed_sink(Sink::File).await;
     }
 
     #[tokio::test]
     #[ignore = "requires real embedded MPB guest and local r0vm"]
     async fn live_signed_mpb_receipt_to_loopback() {
-        exercise_signed_sink(true).await;
+        exercise_signed_sink(Sink::Loopback).await;
     }
 
-    async fn exercise_signed_sink(http: bool) {
+    #[tokio::test]
+    #[ignore = "requires real embedded MPB guest and local r0vm"]
+    async fn live_signed_mpb_uncertain_acknowledgement() {
+        exercise_signed_sink(Sink::Uncertain).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sink {
+        File,
+        Loopback,
+        Uncertain,
+    }
+
+    async fn exercise_signed_sink(sink: Sink) {
         use super::super::{
             router_tests::test_state,
             run_handler,
@@ -420,7 +433,7 @@ mod tests {
         });
         let root = tmp.path().join("effects");
         let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let server = if http {
+        let server = if sink != Sink::File {
             assert!(std::env::var_os("MPRD_EXECUTOR_API_KEY").is_none());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             config.execution.executor_type = "idempotent_http".into();
@@ -430,7 +443,12 @@ mod tests {
                 move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| async move {
                     let key = headers["idempotency-key"].to_str().unwrap().to_owned();
                     tx.send((key, body)).unwrap();
-                    Json(serde_json::json!({"success":true}))
+                    if sink == Sink::Uncertain {
+                        // The receiver got the request but did not acknowledge it.
+                        Json(serde_json::json!({}))
+                    } else {
+                        Json(serde_json::json!({"success":true}))
+                    }
                 },
             );
             let router = axum::Router::new().route("/execute", route);
@@ -473,10 +491,35 @@ mod tests {
         )
         .await
         .0;
-        assert!(got.success, "{:?}", got.message);
+        assert_eq!(got.success, sink != Sink::Uncertain, "{:?}", got.message);
         let records = store.list_summaries(std::time::Duration::ZERO).unwrap();
         assert_eq!(records.len(), 1);
         let record = store.read_record(&records[0].id).unwrap();
+        use crate::operator::api::ExecutionStatus;
+        if sink == Sink::Uncertain {
+            assert!(got.message.unwrap().contains("uncertain remote outcome"));
+            assert!(matches!(
+                record.summary.execution_status,
+                ExecutionStatus::Unresolved
+            ));
+            assert!(record.execution.is_none());
+            let config = app.config.clone();
+            let err = tokio::task::spawn_blocking(move || {
+                super::super::validate_serve_startup_config(&config, false)
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(err.to_string().contains("pending barrier"), "{err}");
+        } else {
+            assert!(matches!(
+                record.summary.execution_status,
+                ExecutionStatus::Success
+            ));
+            let execution = record.execution.as_ref().unwrap();
+            assert!(execution.success && execution.message.is_none());
+            assert_eq!(execution.executor, app.config.execution.executor_type);
+        }
         let proof = &record.proof;
         assert!(proof.execution_binding_vector_hash.is_some());
         assert!(proof.execution_ready_packet_hash.is_some());
@@ -531,7 +574,11 @@ mod tests {
             assert!(received.try_recv().is_err(), "duplicate HTTP delivery");
             assert_eq!(
                 paths[0].file_name().unwrap().to_str().unwrap(),
-                format!("{key}.committed.json")
+                if sink == Sink::Uncertain {
+                    format!("{key}.pending.json")
+                } else {
+                    format!("{key}.committed.json")
+                }
             );
             assert_eq!(body["idempotency_key_v1"], key);
             assert_eq!(body["action_preimage_hex"], hex::encode(first));
@@ -556,7 +603,7 @@ mod tests {
             assert_eq!(entry["action_preimage_hex"], hex::encode(first));
         }
         eprintln!(
-            "verified MPB image {} and persisted the exact selected action",
+            "verified MPB image {} and checked the exact selected action",
             hex::encode(image_id)
         );
     }

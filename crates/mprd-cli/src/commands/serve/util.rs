@@ -31,43 +31,6 @@ pub(super) fn fingerprint_hex(bytes: &[u8]) -> String {
     hex::encode(&digest[..8])
 }
 
-pub(super) fn prune_seen(
-    seen: &mut HashMap<String, i64>,
-    retention_ms: Option<i64>,
-    max_entries: Option<usize>,
-) {
-    if seen.is_empty() {
-        return;
-    }
-
-    if let Some(retention_ms) = retention_ms {
-        let cutoff = now_ms().saturating_sub(retention_ms);
-        seen.retain(|_, ts| *ts >= cutoff);
-    }
-
-    if let Some(max_entries) = max_entries {
-        if seen.len() <= max_entries {
-            return;
-        }
-        let mut entries: Vec<(&String, &i64)> = seen.iter().collect();
-        entries.sort_by_key(|(_, ts)| std::cmp::Reverse(**ts));
-        let remove_ids: Vec<String> = entries
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, (id, _))| {
-                if idx >= max_entries {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for id in remove_ids {
-            seen.remove(&id);
-        }
-    }
-}
-
 fn json_number_to_value(n: &serde_json::Number) -> Option<Value> {
     let Some(i) = n.as_i64() else {
         return n.as_u64().map(Value::UInt);
