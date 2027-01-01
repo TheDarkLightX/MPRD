@@ -672,7 +672,7 @@ async fn run_handler(
                      // Notify UI
                     let _ = self.live_tx.send(
                         serde_json::json!({
-                            "type": "decision_completed",
+                            "type": "decision_verified",
                             "decisionId": id,
                         })
                         .to_string(),
@@ -790,6 +790,7 @@ async fn run_handler(
                  inner: Box<dyn mprd_core::ExecutorAdapter + Send + Sync>,
                  config: &'a super::MprdConfigFile,
                  registry: &'a SignedRegistryStateV1,
+                 store: &'a op_store::OperatorStore,
              }
              impl mprd_core::ExecutorAdapter for BoxedExecutor<'_> {
                  fn execute(
@@ -804,11 +805,25 @@ async fn run_handler(
                      ready: &mprd_core::ExecutionReadyBundle<'_>,
                  ) -> mprd_core::Result<mprd_core::ExecutionResult> {
                      production::recheck_inputs(self.config, self.registry, &ready.token().state_hash, &ready.token().state_ref)?;
-                     self.inner.execute_ready(ready)
+                     let id = hex::encode(op_store::decision_id_v1(ready.token()).0);
+                     self.store.begin_signed_delivery(&id).map_err(|e|
+                         mprd_core::MprdError::ExecutionError(format!("cannot record signed handoff: {e}")))?;
+                     let start = Instant::now();
+                     let mut result = self.inner.execute_ready(ready)?;
+                     // A receiver may return sensitive text. Record the outcome
+                     // and duration without copying that text into the audit.
+                     if let Err(err) = self.store.write_execution_result(
+                         &id, result.success, None, self.config.execution.executor_type.clone(),
+                         start.elapsed().as_millis() as u64,
+                     ) {
+                         tracing::error!(decision = %id, error = %err, "Delivery audit incomplete");
+                         result.message = Some(format!("Delivery result received but audit incomplete for {id}. Reconcile before retrying."));
+                     }
+                     Ok(result)
                  }
              }
 
-             let executor = BoxedExecutor { inner: guarded_executor, config: &config, registry: &signed_registry };
+             let executor = BoxedExecutor { inner: guarded_executor, config: &config, registry: &signed_registry, store: &store };
              let ready_bridge = SignedRegistryExecutionReadyBridge {
                  signed_registry_state: signed_registry.clone(),
                  registry_state_verifying_key: registry_vk.clone(),
@@ -946,7 +961,10 @@ impl DecisionFilter {
             DecisionFilter::Allowed => matches!(decision.verdict, op_api::Verdict::Allowed),
             DecisionFilter::Denied => matches!(decision.verdict, op_api::Verdict::Denied),
             DecisionFilter::Executed => {
-                !matches!(decision.execution_status, op_api::ExecutionStatus::Skipped)
+                matches!(
+                    decision.execution_status,
+                    op_api::ExecutionStatus::Success | op_api::ExecutionStatus::Failed
+                )
             }
             DecisionFilter::Failed => {
                 matches!(decision.proof_status, op_api::ProofStatus::Failed)
@@ -954,6 +972,10 @@ impl DecisionFilter {
             }
             DecisionFilter::Pending => {
                 matches!(decision.proof_status, op_api::ProofStatus::Pending)
+                    || matches!(
+                        decision.execution_status,
+                        op_api::ExecutionStatus::Unresolved
+                    )
             }
         }
     }
@@ -2285,7 +2307,7 @@ fn build_alerts(
             break;
         }
 
-        if matches!(d.execution_status, op_api::ExecutionStatus::Failed) {
+        if let Some(message) = d.execution_status.alert(&decision_id) {
             let id = format!("execution_error:{decision_id}");
             let acknowledged = state.store.is_alert_acknowledged(&id);
             if !(unack_only && acknowledged) {
@@ -2294,7 +2316,7 @@ fn build_alerts(
                     timestamp: d.timestamp,
                     severity: op_api::AlertSeverity::Warning,
                     alert_type: op_api::AlertType::ExecutionError,
-                    message: format!("Execution failed for decision {decision_id}"),
+                    message,
                     decision_id: Some(decision_id.clone()),
                     acknowledged,
                 });

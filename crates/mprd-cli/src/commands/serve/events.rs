@@ -22,11 +22,27 @@ pub(super) async fn poll_store_events(
         let summaries = store.list_summaries(Duration::from_millis(0));
         if let Ok(items) = summaries {
             for d in items {
-                if !known_decisions.contains_key(&d.id) {
-                    known_decisions.insert(d.id.clone(), d.timestamp);
+                let change = format!("{}:{:?}:{:?}", d.id, d.proof_status, d.execution_status);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    known_decisions.entry(change)
+                {
                     if let Ok(record) = store.read_record(&d.id) {
+                        entry.insert(d.timestamp);
+                        let event_type = match record.summary.execution_status {
+                            op_api::ExecutionStatus::Unresolved => "execution_unresolved",
+                            op_api::ExecutionStatus::Skipped
+                                if matches!(
+                                    record.summary.proof_status,
+                                    op_api::ProofStatus::Verified
+                                ) =>
+                            {
+                                "decision_verified"
+                            }
+                            op_api::ExecutionStatus::Skipped => "decision_recorded",
+                            _ => "decision_completed",
+                        };
                         let event = serde_json::json!({
-                            "type": "decision_completed",
+                            "type": event_type,
                             "decisionId": d.id,
                             "policyHash": record.token.policy_hash,
                             "stateHash": record.token.state_hash,
@@ -64,10 +80,11 @@ pub(super) async fn poll_store_events(
                             }
                         }
 
-                        if matches!(
-                            record.summary.execution_status,
-                            op_api::ExecutionStatus::Failed
-                        ) {
+                        if let Some(message) = record
+                            .summary
+                            .execution_status
+                            .alert(&record.decision_id_hex)
+                        {
                             let alert_id = format!("execution_error:{}", record.decision_id_hex);
                             if !known_alerts.contains_key(&alert_id)
                                 && !store.is_alert_acknowledged(&alert_id)
@@ -81,7 +98,7 @@ pub(super) async fn poll_store_events(
                                             "timestamp": record.token.timestamp_ms,
                                             "severity": "warning",
                                             "type": "execution_error",
-                                            "message": format!("Execution failed for decision {}", record.decision_id_hex),
+                                            "message": message,
                                             "decisionId": record.decision_id_hex,
                                             "acknowledged": false,
                                         }

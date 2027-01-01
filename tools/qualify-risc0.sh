@@ -24,6 +24,7 @@ one_test qualify_guest_receipts -p mprd-zk --test guest_qualification
 one_test replay_guest_receipts -p mprd-zk --test guest_qualification
 one_test live_signed_mpb_receipt_to_file -p mprd-cli
 one_test live_signed_mpb_receipt_to_loopback -p mprd-cli
+one_test live_signed_mpb_uncertain_acknowledgement -p mprd-cli
 millis=$(sed -n 's/.*RISC Zero proof generated elapsed_ms=\([0-9]*\).*/\1/p' "$MPRD_QUALIFICATION_DIR/live_signed_mpb_receipt_to_file.log")
 [[ $millis =~ ^[0-9]+$ ]] && (( millis > 0 )) || { echo 'Expected one measured proof' >&2; exit 1; }
 printf '%s\n' "$millis" >"$MPRD_QUALIFICATION_DIR/fresh_proof_ms.txt"
